@@ -6,7 +6,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"github.com/charmbracelet/log"
 	"github.com/knadh/koanf"
@@ -190,11 +189,6 @@ func (c *Config) validate() error {
 		return err
 	}
 
-	err = c.Cluster.Consensus.Validate()
-	if err != nil {
-		return err
-	}
-
 	err = c.Failover.Alpenglow.Validate(c.Failover.PollIntervalDuration)
 	if err != nil {
 		return err
@@ -247,33 +241,7 @@ func (c *Config) validate() error {
 		c.logger.Warn("failover.takeover_jitter_duration is deprecated and this value will be ignored - takeover delays are now deterministic based on <zero-indexed gossip state IP rank>*<poll_interval_duration>")
 	}
 
-	// failover.delinquent_slot_distance_override enabled but distance is too short - warn that it will be set to a safer value
-	if c.Failover.DelinquentSlotDistanceOverride.Enabled && c.Failover.DelinquentSlotDistanceOverride.Value <= 1 {
-		c.logger.Warnf("failover.delinquent_slot_distance_override is enabled but distance %d <= 1 slot - setting to 2 slots",
-			c.Failover.DelinquentSlotDistanceOverride.Value)
-		c.Failover.DelinquentSlotDistanceOverride.Value = 2
-	}
-
-	// failover.delinquent_slot_distance_override is below Agave's default of 128 - peers may be declared delinquent before
-	// their own /health endpoint agrees; recommend setting --health-check-slot-distance on the validator to match
-	if c.Failover.DelinquentSlotDistanceOverride.Enabled && c.Failover.DelinquentSlotDistanceOverride.Value < 128 {
-		c.logger.Warnf("failover.delinquent_slot_distance_override value %d is below Agave's default of 128 slots - a peer may be declared delinquent before its /health endpoint agrees; consider adding --health-check-slot-distance %d to your validator startup flags to align the thresholds",
-			c.Failover.DelinquentSlotDistanceOverride.Value,
-			c.Failover.DelinquentSlotDistanceOverride.Value)
-	}
-
-	// failover.deliquent_slot_distance_override is enabled - print warning
-	if c.Failover.DelinquentSlotDistanceOverride.Enabled {
-		// delinquentSlotDistanceDuration estimated duration behind given 400ms slot time
-		delinquentSlotDistanceInt64 := int64(c.Failover.DelinquentSlotDistanceOverride.Value)
-		delinquentSlotDistanceDuration := time.Duration(delinquentSlotDistanceInt64) * 400 * time.Millisecond
-		c.logger.Warnf("failover.deliquent_slot_distance_override enabled - nodes considered delinquent if behind by more than %d slots (~%s)",
-			c.Failover.DelinquentSlotDistanceOverride.Value,
-			delinquentSlotDistanceDuration,
-		)
-	}
-
-	c.warnAboutTowerOnlySettings()
+	c.warnAboutDeprecatedSettings()
 
 	// Validate retention and prepare the recording destination when enabled.
 	if err := c.Failover.Recording.Prepare(c.File); err != nil {
@@ -287,15 +255,19 @@ func (c *Config) validate() error {
 	return nil
 }
 
-// warnAboutTowerOnlySettings warns about failover settings that only take effect while the
-// cluster runs TowerBFT, because Alpenglow votes are judged by vote lag instead of delinquency.
-func (c *Config) warnAboutTowerOnlySettings() {
-	mode := c.Cluster.Consensus.Mode
-	if mode == ConsensusModeAlpenglow && c.Failover.DelinquencyBypass {
-		c.logger.Warn("failover.delinquency_bypass is ignored because cluster.consensus.mode is alpenglow")
+// warnAboutDeprecatedSettings warns about TowerBFT and migration-era settings that are no longer used.
+func (c *Config) warnAboutDeprecatedSettings() {
+	if c.Cluster.Consensus.Mode != "" || c.Cluster.Consensus.DetectionIntervalDuration != 0 {
+		c.logger.Warn("cluster.consensus is deprecated and ignored - solana-validator-ha only supports Alpenglow consensus")
 	}
-	if mode != ConsensusModeTower && c.Failover.DelinquentSlotDistanceOverride.Enabled {
-		c.logger.Warnf("failover.delinquent_slot_distance_override only applies while the cluster runs TowerBFT (cluster.consensus.mode is %s)", mode)
+	if c.Failover.DelinquencyBypass {
+		c.logger.Warn("failover.delinquency_bypass is deprecated and ignored - Alpenglow vote-lag evidence replaces TowerBFT delinquency")
+	}
+	if c.Failover.DelinquentSlotDistanceOverride.Enabled || c.Failover.DelinquentSlotDistanceOverride.Value > 0 {
+		c.logger.Warn("failover.delinquent_slot_distance_override is deprecated and ignored - use failover.alpenglow.vote_lag_slots_threshold instead")
+	}
+	if c.Failover.Alpenglow.WarmupSlots > 0 {
+		c.logger.Warn("failover.alpenglow.warmup_slots is deprecated and ignored")
 	}
 }
 

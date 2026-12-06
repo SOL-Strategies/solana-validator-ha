@@ -1,7 +1,9 @@
 # Design: Alpenglow-aware failover
 
-Status: **in review** · Implementation: #64 (observe-only), #65 (activation); network isolation
-(§5) follows separately · Verified against agave `v4.3.0-rc.1` (`2e10d67f90`) · Tested on testnet (§11)
+> [!NOTE]
+> **Historical:** Legacy TowerBFT consensus support, consensus phase detection (§3), and `getAgGenesisCert` / warm-up checks have since been removed; `solana-validator-ha` now runs Alpenglow-only. The Alpenglow voting, veto, and network isolation designs (§4–§5) remain active.
+
+Status: **implemented (Alpenglow-only)** · Verified against agave `v4.3.0-rc.1` (`2e10d67f90`) · Tested on testnet (§11)
 
 ## 1. Problem
 

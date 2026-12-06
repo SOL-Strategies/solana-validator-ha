@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/sol-strategies/solana-validator-ha/internal/config"
-	"github.com/sol-strategies/solana-validator-ha/internal/consensus"
 	"github.com/sol-strategies/solana-validator-ha/internal/rpc"
 	solanagorpc "github.com/solana-foundation/solana-go/v2/rpc"
 )
@@ -27,7 +26,6 @@ var testNow = time.Date(2026, 9, 25, 12, 0, 0, 0, time.UTC)
 func testAlpenglowConfig() config.Alpenglow {
 	return config.Alpenglow{
 		VoteLagSlotsThreshold:             testVoteLagLimit,
-		WarmupSlots:                       64,
 		FinalizationStallDuration:         15 * time.Second,
 		NetworkStakeCheckIntervalDuration: time.Minute,
 	}
@@ -84,8 +82,7 @@ func blsKeyAccounts(keys ...byte) map[string]interface{} {
 	return map[string]interface{}{"context": map[string]interface{}{"slot": 1}, "value": values}
 }
 
-// newAlpenglowTestState returns a State in the Alpenglow phase (genesis slot 100, long past
-// warm-up) whose cluster RPC answers with responses, at the fixed time testNow.
+// newAlpenglowTestState returns a State whose cluster RPC answers with responses, at the fixed time testNow.
 func newAlpenglowTestState(t *testing.T, responses map[string]interface{}) *State {
 	t.Helper()
 	server := newGossipMockRPCServer(t, responses)
@@ -96,7 +93,6 @@ func newAlpenglowTestState(t *testing.T, responses map[string]interface{}) *Stat
 		ConfigPeers:  config.Peers{"peer1": {IP: testDeclaredIP, Name: "peer1"}},
 		Alpenglow:    testAlpenglowConfig(),
 	})
-	state.SetConsensusView(consensus.View{Phase: consensus.PhaseAlpenglow, GenesisSlot: 100})
 	state.now = func() time.Time { return testNow }
 	return state
 }
@@ -114,8 +110,7 @@ func stalledFinalization() finalizationTracker {
 func TestRefresh_AlpenglowVoteEvidence(t *testing.T) {
 	tests := []struct {
 		name            string
-		view            *consensus.View // nil keeps the Alpenglow phase, long past warm-up
-		voteAccounts    interface{}     // nil leaves getVoteAccounts unanswered
+		voteAccounts    interface{} // nil leaves getVoteAccounts unanswered
 		finalization    finalizationTracker
 		stakeRatioMin   float64
 		wantLeaderless  int
@@ -204,24 +199,6 @@ func TestRefresh_AlpenglowVoteEvidence(t *testing.T) {
 			voteAccounts: nil,
 			finalization: liveFinalization(),
 		},
-		{
-			name:         "warm-up ignores vote evidence",
-			view:         &consensus.View{Phase: consensus.PhaseAlpenglow, GenesisSlot: testProcessedSlot - 10},
-			voteAccounts: alpenglowVoteAccounts(testProcessedSlot-100, 1000, 9000, false),
-			finalization: liveFinalization(),
-		},
-		{
-			name:         "migration window ignores vote evidence",
-			view:         &consensus.View{Phase: consensus.PhaseMigrating},
-			voteAccounts: alpenglowVoteAccounts(testProcessedSlot-500, 1000, 9000, false),
-			finalization: liveFinalization(),
-		},
-		{
-			name:         "unknown phase ignores vote evidence",
-			view:         &consensus.View{Phase: consensus.PhaseUnknown},
-			voteAccounts: alpenglowVoteAccounts(testProcessedSlot-500, 1000, 9000, false),
-			finalization: liveFinalization(),
-		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -234,9 +211,6 @@ func TestRefresh_AlpenglowVoteEvidence(t *testing.T) {
 				responses["getVoteAccounts"] = tt.voteAccounts
 			}
 			state := newAlpenglowTestState(t, responses)
-			if tt.view != nil {
-				state.SetConsensusView(*tt.view)
-			}
 			state.finalization = tt.finalization
 			state.alpenglowCfg.NetworkCurrentStakeRatioMin = tt.stakeRatioMin
 
@@ -551,50 +525,6 @@ func TestRefresh_LeaderlessStreakIsVoteOnly(t *testing.T) {
 	}
 	if state.LeaderlessSamplesCount != 3 {
 		t.Errorf("LeaderlessSamplesCount = %d, want 3", state.LeaderlessSamplesCount)
-	}
-}
-
-func TestRefresh_TowerLeaderlessReasons(t *testing.T) {
-	tests := []struct {
-		name         string
-		voteAccounts interface{}
-		wantReason   string
-	}{
-		{
-			name:         "delinquent",
-			voteAccounts: delinquentVoteAccountsResult([]string{testActivePubkey}, 100),
-			wantReason:   LeaderlessReasonDelinquent,
-		},
-		{
-			name:         "no vote account",
-			voteAccounts: votingVoteAccountsResult(nil),
-			wantReason:   LeaderlessReasonNoVoteAccount,
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			server := newGossipMockRPCServer(t, map[string]interface{}{
-				"getClusterNodes": []interface{}{gossipClusterNode(testActivePubkey, testDeclaredIP)},
-				"getVoteAccounts": tt.voteAccounts,
-				"getBalance":      balanceResult(10_000_000),
-				"getSlot":         500,
-			})
-			state := NewState(Options{
-				ClusterRPC:   rpc.NewClient("test", server.URL),
-				ActivePubkey: testActivePubkey,
-				SelfIP:       testSelfIP,
-				ConfigPeers:  config.Peers{"peer1": {IP: testDeclaredIP, Name: "peer1"}},
-			})
-
-			state.Refresh()
-
-			if got := state.LeaderlessReason(); got != tt.wantReason {
-				t.Errorf("LeaderlessReason() = %q, want %q", got, tt.wantReason)
-			}
-			if !state.LeaderlessStreakIsVoteOnly() {
-				t.Error("LeaderlessStreakIsVoteOnly() = false, want true")
-			}
-		})
 	}
 }
 

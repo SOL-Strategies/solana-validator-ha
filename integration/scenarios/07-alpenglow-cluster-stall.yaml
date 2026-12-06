@@ -7,13 +7,9 @@ initial_state:
   active_validator: validator-1
 
 steps:
-  - name: switch the cluster to Alpenglow
-    action: set_phase
-    phase: alpenglow
-
-  - name: wait for detection and the warm-up
+  - name: wait for finalization baseline
     action: wait
-    duration: 12s
+    duration: 6s
 
   - name: stall finalization
     action: stall_finalization

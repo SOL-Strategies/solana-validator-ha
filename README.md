@@ -73,15 +73,13 @@ failover:
 - **🏁 First-Responder Failover**: Race-based failover with deterministic rank-based delay so the highest-priority eligible passive validator assumes the active role. Default ordering is ascending IP sort; operators can override with explicit `failover.priority` per node
 - **📼 Incident Recording**: Optionally checkpoints timestamped JSON from the first anomalous network observation through recovery, demotion, or takeover — for multi-node diagnosis and replay
 
-## Upgrading from v0.1.24
+## Upgrading
 
-Existing configuration files remain valid, but this release changes failover behavior:
+`solana-validator-ha` only supports **Alpenglow** consensus; legacy TowerBFT support and consensus phase detection have been removed.
 
-- **Tower:** existing voting-based failover rules continue.
-- **Alpenglow:** vote-lag failover is now active rather than observe-only. Promotion requires matching local genesis; Tower-only delinquency settings are ignored.
-- **Both:** isolation demotion is enabled by default when cluster RPC repeatedly fails and the local processed slot stops advancing.
-
-Ensure `validator.rpc_url` reaches the local validator and your passive command works without network access. See [Alpenglow](#alpenglow) and [Network isolation](#network-isolation) for requirements and limitations.
+- **Deprecated config keys (warned and ignored on startup):** `cluster.consensus.*`, `failover.delinquency_bypass`, `failover.delinquent_slot_distance_override`, and `failover.alpenglow.warmup_slots`.
+- **Removed Prometheus metrics:** `solana_validator_ha_consensus_phase`, `solana_validator_ha_alpenglow_genesis_slot`, and `solana_validator_ha_local_alpenglow_genesis_match`.
+- **Isolation demotion:** enabled by default when cluster RPC repeatedly fails and the local processed slot stops advancing. Ensure `validator.rpc_url` reaches the local validator and your passive command works without network access. See [Alpenglow](#alpenglow) and [Network isolation](#network-isolation).
 
 To disable isolation demotion:
 
@@ -90,8 +88,6 @@ failover:
   isolation:
     enabled: false
 ```
-
-This does not disable Alpenglow failover.
 
 ## Installation
 
@@ -220,18 +216,6 @@ cluster:
   # recovery window. Lower if your RPC provider recovers faster.
   rpc_url_cooldown_duration: 60s
 
-  # How the cluster's consensus protocol is determined. See "Alpenglow" below.
-  consensus:
-
-    # required: false | default: auto
-    # auto: detect TowerBFT, the migration window and Alpenglow from RPC.
-    # tower | alpenglow: pin the behaviour and skip detection.
-    mode: auto
-
-    # required: false | default: 60s
-    # How often the consensus phase is queried until Alpenglow is detected.
-    detection_interval_duration: 60s
-
 failover:
 
   # required: false | default: false
@@ -269,35 +253,6 @@ failover:
   #     sits inside gossip propagation jitter and increases false-positive failover risk)
   leaderless_confirmation_poll_duration: 1s
 
-  # required: false | default: false
-  # When true, skips the leaderless sample threshold if the active peer is declared delinquent
-  # by the network (and not due to a sub-rent-exempt vote account balance), triggering failover
-  # immediately on the current gossip refresh.
-  # ⚠️ Risk: a validator on a minority fork appears delinquent but may recover. Enabling this
-  # removes the leaderless threshold recovery window and can cause unnecessary failovers.
-  # See "Delinquency Fast-Path" below for the full trade-off analysis before enabling.
-  delinquency_bypass: false
-
-  # Overrides the number of slots a peer must be behind the tip to be considered delinquent.
-  # ⚠️ Set with caution — too low a value causes false positives on transient hiccups.
-  # The Agave default is 128 slots (~51s), defined as DELINQUENT_VALIDATOR_SLOT_DISTANCE:
-  #   https://github.com/anza-xyz/agave/blob/master/rpc-client-types/src/request.rs
-  # Since Agave v2.0, --health-check-slot-distance also defaults to 128 via the same constant:
-  #   https://github.com/anza-xyz/agave/blob/master/validator/src/commands/run/args/json_rpc_config.rs
-  # Under TowerBFT both thresholds agree — there is no gap between delinquency detection and
-  # health status. If you set value below 128, add --health-check-slot-distance <value> to your
-  # validator startup flags to keep the thresholds aligned — a startup warning will remind you if not.
-  # Under Alpenglow they no longer measure the same thing and this override is not used; see "Alpenglow".
-  # Values <= 1 are clamped to 2 on startup.
-  delinquent_slot_distance_override:
-
-    # required: false | default: false
-    enabled: false
-
-    # required: false | default: 128
-    # Slots behind the tip at which a peer is considered delinquent (when enabled: true).
-    value: 128
-
   # Guards against startup health flaps: a validator that briefly reports healthy during
   # startup before falling behind and going unhealthy again.
   self_healthy:
@@ -319,17 +274,13 @@ failover:
     # Set to 0 to disable grace (any failure resets immediately — original behaviour).
     unhealthy_grace_count: 1
 
-  # Vote evidence used once the cluster runs Alpenglow. Ignored under TowerBFT. See "Alpenglow".
+  # Alpenglow vote-evidence settings. See "Alpenglow" below.
   alpenglow:
 
     # required: false | default: 32 | min: 16
     # Slots the active's last vote may trail the processed slot before it counts as not voting.
     # A healthy Alpenglow validator trails by up to ~9 slots.
     vote_lag_slots_threshold: 32
-
-    # required: false | default: 64
-    # Slots the cluster must finalize past the Alpenglow genesis slot before vote evidence is trusted.
-    warmup_slots: 64
 
     # required: false | default: 15s, or poll_interval_duration if longer | min: poll_interval_duration
     # The cluster counts as stalled if its finalized slot has not advanced for this long.
@@ -544,66 +495,28 @@ WARN [rpc_client]: RPC endpoint rate-limited or access forbidden, cooling down
 
 During the cooldown the URL is still retried as a last resort, but healthy URLs are always attempted first.
 
-## Delinquency Fast-Path
-
-`solana-validator-ha` can optionally bypass the leaderless sample threshold when the Solana network itself declares the active peer delinquent via `getVoteAccounts`. Enable it with:
-
-```yaml
-failover:
-  delinquency_bypass: true  # default: false
-```
-
-**What it does**: when the active peer is visible in gossip but declared delinquent (not due to a low vote account balance), failover is triggered immediately on the current gossip refresh — no further confirmation samples are needed.
-
-**Why it can help — the "ghost validator" scenario**: the active validator is running and reachable in gossip but has stopped voting. Without the bypass, detection requires the full `leaderless_samples_threshold × poll_interval_duration` (~15 s at defaults) _on top of_ the delinquency detection time (~30–51 s). With the bypass, failover triggers as soon as delinquency is declared by the cluster.
-
-**Why it is disabled by default — fork recovery risk**: a validator that lands on a minority fork will appear delinquent from the canonical chain's perspective, but may recover on its own once the fork dies. If the bypass fires during that window and the validator subsequently recovers, you risk two nodes briefly holding the active identity simultaneously — a double-signing scenario. The leaderless sample threshold provides a natural recovery window: if the validator comes back and votes again, the next gossip refresh clears the delinquency flag and the failover is aborted.
-
-**When it is safe to enable**: if your validator can enter a "ghost" state — running, in gossip, but permanently stopped voting — that it cannot self-recover from, and your network conditions make prolonged minority forks very unlikely. Most operators running on well-connected infrastructure with stable peers do not need this.
-
-**Low-balance exemption**: validators delinquent due to a sub-rent-exempt vote account balance (~0.00089 SOL) are explicitly excluded from the bypass. This is a funding issue, not a validator failure, and should not trigger a failover.
-
-The delinquency threshold used for detection is `failover.delinquent_slot_distance_override` (if configured) or the Agave default of 128 slots (~51 s).
-
-The fast-path only applies while the cluster runs TowerBFT. Under Alpenglow it is ignored (with a warning), because vote-lag evidence replaces delinquency; see [Alpenglow](#alpenglow).
-
 ## Alpenglow
 
-Alpenglow replaces TowerBFT votes with BLS votes that are aggregated into certificates. Gossip presence still means the same thing, but the voting signals change meaning:
+Under Alpenglow, BLS votes are aggregated into certificates:
 
-- **`lastVote`** in `getVoteAccounts` is only updated when a certificate that includes the validator lands in a block, so a healthy validator trails the tip by up to ~9 slots instead of ~1–3.
-- **`getHealth`** compares the local node against the highest *finalized* slot, and reports unknown until the node has seen a finalization. It no longer agrees with the 128-slot delinquency threshold.
+- **`lastVote`** in `getVoteAccounts` is updated when a certificate that includes the validator lands in a block, so a healthy validator trails the tip by up to ~9 slots.
+- **`getHealth`** compares the local node against the highest *finalized* slot, and reports unknown until the node has seen a finalization.
 - **A cluster-wide stall** (no finalization) freezes every validator's `lastVote` at once. Failing over cannot help and adds equivocation risk.
 - **A vote account left out of the voter set** cannot vote from any node. Agave leaves out staked accounts with no BLS pubkey, or with a BLS pubkey or node identity shared with another staked account that has a BLS pubkey, yet `getVoteAccounts` still lists them with their stake.
 
-`solana-validator-ha` therefore tracks the cluster's consensus phase and judges the active peer by the rules of that phase:
+An active peer counts as down when it is **missing from gossip**, or when its **vote lag exceeds `vote_lag_slots_threshold` while the cluster keeps finalizing** and no veto applies:
 
-| Phase | How it is detected | Active counts as down when | Vetoes |
-|---|---|---|---|
-| `tower` | Alpenglow feature gate not active | missing from gossip, or delinquent / no vote account (unchanged) | none |
-| `migrating` / `unknown` | feature gate active but no Alpenglow genesis certificate yet / nothing answered | missing from gossip only; vote evidence is ignored | none |
-| `alpenglow` (warm-up) | `getAgGenesisCert` returned a certificate; finalized slot ≤ genesis + `warmup_slots` | missing from gossip only | none |
-| `alpenglow` | as above, after the warm-up | missing from gossip, or vote lag > `vote_lag_slots_threshold` while the cluster finalizes | stall, excluded vote account, ineffective failover, local genesis |
-
-- **Detection.** With `cluster.consensus.mode: auto`, the phase is read from the Alpenglow feature gate account (`A1pengvuM6JEcyNuTnMqepBKhwHE3N6PmUrdATGawhJS`) and `getAgGenesisCert`. If the cluster RPCs cannot answer `getAgGenesisCert` (including unsupported methods, timeouts, or connection failures), the local validator is asked instead. A successful response with no certificate still uses the feature gate to determine the phase. Once a genesis certificate is seen, the phase stays `alpenglow` for the life of the process.
-- **Vote lag.** `lastVote` and the processed slot are read from the same RPC node, so the lag is not skewed by nodes at different heights. The active counts as not voting only while the cluster keeps finalizing (the finalized slot advanced within `finalization_stall_duration`) and at least `network_current_stake_ratio_min` of stake is current. A finalization certificate needs 60% of stake, so if the cluster finalizes and the active's votes still do not land, the fault is local to the active. At the defaults a zombie active is replaced in ~25–30 s, instead of ~66 s through delinquency.
+- **Vote lag.** `lastVote` and the processed slot are read from the same RPC node, so the lag is not skewed by nodes at different heights. The active counts as not voting only while the cluster keeps finalizing (the finalized slot advanced within `finalization_stall_duration`) and at least `network_current_stake_ratio_min` of stake is current. A finalization certificate needs 60% of stake, so if the cluster finalizes and the active's votes still do not land, the fault is local to the active. At the defaults a zombie active is replaced in ~25–30 s.
 - **Vetoes.** These are logged, counted in `solana_validator_ha_failover_vetoes_total`, and do not count against the active:
   - `cluster_stalled`: the finalized slot stops advancing, trails the processed slot by more than the threshold, or too little stake is current.
   - `vote_account_excluded`: the vote account has no stake, or is left out of the voter set. Before counting the active as not voting, the vote accounts' BLS pubkeys are read with `getMultipleAccounts` (only the first 193 bytes of each staked account) and Agave's voter-set rules are applied. The answer is reused for up to 10 minutes while the votes stay missing. It is based on the accounts' current state, while Agave uses the epoch's stake snapshot, so a key changed within the last epoch or two can be judged early. A BLS pubkey that is set but is not a valid curve point is not detected. If the keys cannot be read, the active is judged by its votes alone.
   - `failover_ineffective`: the active identity already moved to another node while the votes were not landing, and they still do not land. HA peers share one vote account, so the fault is with the account and another failover would not help. This allows at most one takeover per spell of missing votes; the spell ends when the votes land again. It also stops a takeover when the new active has a separate fault of its own, until its votes land or it drops out of gossip.
 
   A leaderless streak in which the active was ever missing from gossip is never vetoed: a dead host is dead during a stall too.
-- **Local genesis.** Under Alpenglow a passive node is only promoted if its local validator reports the cluster's Alpenglow genesis slot, on top of the usual health checks. This is checked again right before promotion, after re-reading the consensus phase, in case the cluster entered Alpenglow during the takeover delay. Otherwise the takeover is aborted (`aborted_local_not_migrated`) and the next-ranked peer takes over.
 
 ### Vote history on failover
 
-Under Alpenglow, a validator restores its vote history for the new identity on `set-identity`, and starts a fresh one when there is none. The vote history file plays the role the tower file used to. If your active command copies the tower file to the new active before switching identity, copy the vote history file as well. `solana-validator-ha` does not move files itself.
-
-### Before upgrading
-
-If you ran the previous, observe-only release on an Alpenglow cluster, check its flight hours before upgrading: `solana_validator_ha_alpenglow_vote_verdicts_total{verdict="not_voting"}` should only have grown while the active was genuinely failing, and `solana_validator_ha_active_vote_lag_slots` should stay well below `vote_lag_slots_threshold`.
-
-Keep `cluster.consensus.mode: auto`. Check that your `cluster.rpc_urls` answer `getAgGenesisCert`; the local validator is used when they do not. To try the new behaviour without acting on it, run a second instance with `failover.dry_run: true`, separate metrics and health-check ports (`prometheus.port` and `prometheus.health_check_port`), and a separate recording directory if recording is enabled. Compare `solana_validator_ha_active_vote_lag_slots` against `vote_lag_slots_threshold`.
+Under Alpenglow, a validator restores its vote history for the new identity on `set-identity`, and starts a fresh one when there is none. `solana-validator-ha` does not move vote-history files itself — handle any file syncing in your active command if needed.
 
 ## Network isolation
 
@@ -786,17 +699,13 @@ The application exposes Prometheus metrics on the configured port (default: 9090
 - **`solana_validator_ha_update_available`**: Whether a newer release is available (1=yes, 0=no). Updated on startup and periodically per `update.check_interval_duration`
 - **`solana_validator_ha_recording_write_failures_total`**: Number of failed recording checkpoints or final writes
 
-### Consensus Metrics
-- **`solana_validator_ha_consensus_phase{phase}`**: 1 for the current phase (`unknown`, `tower`, `migrating`, `alpenglow`), 0 for the others
-- **`solana_validator_ha_alpenglow_genesis_slot`**: Alpenglow genesis slot, 0 if unknown
+### Alpenglow & Voting Metrics
 - **`solana_validator_ha_active_vote_lag_slots`**: Slots the active's last vote trailed the reference slot in the last sample, when measured
-- **`solana_validator_ha_alpenglow_vote_verdicts_total{verdict}`**: Verdicts of the Alpenglow vote rule on the active peer, one per sample in the Alpenglow phase (`voting`, `not_voting`, `unknown`, `cluster_stalled`, `vote_account_excluded`, `failover_ineffective`)
-- **`solana_validator_ha_failover_vetoes_total{reason}`**: Samples or takeovers where evidence was disregarded because a failover could not help (`cluster_stalled`, `vote_account_excluded`, `failover_ineffective`, `local_not_migrated`, `local_genesis_mismatch`)
-- Alpenglow phase only:
-  - **`solana_validator_ha_local_alpenglow_genesis_match`**: Whether the local validator reports the cluster's Alpenglow genesis (1=yes, 0=no)
-  - **`solana_validator_ha_cluster_finalized_slot`**: Highest finalized slot seen on the cluster RPCs
-  - **`solana_validator_ha_cluster_live`**: Whether the finalized slot is advancing (1=yes, 0=stalled)
-  - **`solana_validator_ha_network_current_stake_ratio`**: Share of stake held by current vote accounts
+- **`solana_validator_ha_alpenglow_vote_verdicts_total{verdict}`**: Verdicts of the Alpenglow vote rule on the active peer, one per sample (`voting`, `not_voting`, `unknown`, `cluster_stalled`, `vote_account_excluded`, `failover_ineffective`)
+- **`solana_validator_ha_failover_vetoes_total{reason}`**: Samples or takeovers where evidence was disregarded because a failover could not help (`cluster_stalled`, `vote_account_excluded`, `failover_ineffective`)
+- **`solana_validator_ha_cluster_finalized_slot`**: Highest finalized slot seen on the cluster RPCs
+- **`solana_validator_ha_cluster_live`**: Whether the finalized slot is advancing (1=yes, 0=stalled)
+- **`solana_validator_ha_network_current_stake_ratio`**: Share of stake held by current vote accounts
 
 ### Metric Labels
 - `validator_name`: Configured validator name

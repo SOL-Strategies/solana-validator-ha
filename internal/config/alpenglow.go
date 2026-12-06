@@ -5,71 +5,29 @@ import (
 	"time"
 )
 
-// ConsensusMode selects how the cluster's consensus protocol is determined.
-type ConsensusMode string
-
 const (
-	// ConsensusModeAuto detects TowerBFT, the migration window and Alpenglow from RPC.
-	ConsensusModeAuto ConsensusMode = "auto"
-	// ConsensusModeTower pins TowerBFT behaviour and skips detection.
-	ConsensusModeTower ConsensusMode = "tower"
-	// ConsensusModeAlpenglow pins Alpenglow behaviour and skips detection.
-	ConsensusModeAlpenglow ConsensusMode = "alpenglow"
-)
-
-const (
-	defaultConsensusDetectionInterval = 60 * time.Second
-
 	defaultVoteLagSlotsThreshold = 32
 	// minVoteLagSlotsThreshold keeps the threshold clear of the healthy Alpenglow lag, which is
 	// up to ~9 slots because rewards are paid 8 slots after the voted slot.
 	minVoteLagSlotsThreshold           = 16
-	defaultWarmupSlots                 = 64
 	defaultFinalizationStallDuration   = 15 * time.Second
 	defaultNetworkStakeCheckInterval   = 60 * time.Second
 	defaultNetworkCurrentStakeRatioMin = 0.85
 )
 
-// Consensus is the cluster.consensus configuration.
+// Consensus is the deprecated cluster.consensus configuration. It is retained only so
+// existing configs parse and emit a startup deprecation warning.
 type Consensus struct {
-	// Mode is auto, tower or alpenglow. Default auto.
-	Mode ConsensusMode `koanf:"mode"`
-	// DetectionIntervalDuration is how often the consensus phase is queried before Alpenglow
-	// is detected. Default 60s.
+	Mode                      string        `koanf:"mode"`
 	DetectionIntervalDuration time.Duration `koanf:"detection_interval_duration"`
 }
 
-// Validate validates the cluster.consensus configuration.
-func (c *Consensus) Validate() error {
-	switch c.Mode {
-	case ConsensusModeAuto, ConsensusModeTower, ConsensusModeAlpenglow:
-	default:
-		return fmt.Errorf("cluster.consensus.mode must be one of auto, tower or alpenglow, got %q", c.Mode)
-	}
-	if c.DetectionIntervalDuration <= 0 {
-		return fmt.Errorf("cluster.consensus.detection_interval_duration must be greater than zero")
-	}
-	return nil
-}
-
-// SetDefaults sets default values for the cluster.consensus configuration.
-func (c *Consensus) SetDefaults() {
-	if c.Mode == "" {
-		c.Mode = ConsensusModeAuto
-	}
-	if c.DetectionIntervalDuration == 0 {
-		c.DetectionIntervalDuration = defaultConsensusDetectionInterval
-	}
-}
-
-// Alpenglow is the failover.alpenglow configuration. It only affects failover decisions once
-// the cluster runs Alpenglow consensus.
+// Alpenglow is the failover.alpenglow configuration.
 type Alpenglow struct {
 	// VoteLagSlotsThreshold is how many slots the active's last vote may trail the processed
 	// slot before it counts as not voting. Default 32, minimum 16.
 	VoteLagSlotsThreshold uint64 `koanf:"vote_lag_slots_threshold"`
-	// WarmupSlots is how many slots past the Alpenglow genesis slot the cluster must finalize
-	// before vote evidence is trusted. Default 64.
+	// WarmupSlots is deprecated and ignored; retained only to emit a startup warning.
 	WarmupSlots uint64 `koanf:"warmup_slots"`
 	// FinalizationStallDuration is how long the finalized slot may stand still before the
 	// cluster counts as stalled. Default 15s, or the failover poll interval if that is longer.
@@ -109,9 +67,6 @@ func (a *Alpenglow) Validate(pollInterval time.Duration) error {
 func (a *Alpenglow) SetDefaults(pollInterval time.Duration) {
 	if a.VoteLagSlotsThreshold == 0 {
 		a.VoteLagSlotsThreshold = defaultVoteLagSlotsThreshold
-	}
-	if a.WarmupSlots == 0 {
-		a.WarmupSlots = defaultWarmupSlots
 	}
 	if a.FinalizationStallDuration == 0 {
 		a.FinalizationStallDuration = max(defaultFinalizationStallDuration, pollInterval)

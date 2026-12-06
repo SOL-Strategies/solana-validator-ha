@@ -87,8 +87,6 @@ func createTestConfig() *config.Config {
 		Cluster: config.Cluster{
 			Name:    "mainnet-beta",
 			RPCURLs: []string{"https://api.mainnet-beta.solana.com"},
-			// pinned so the existing tests exercise TowerBFT behaviour without phase detection
-			Consensus: config.Consensus{Mode: config.ConsensusModeTower},
 		},
 		Failover: config.Failover{
 			PollIntervalDuration:       5 * time.Second,
@@ -1122,70 +1120,9 @@ func TestDelayTakeoverAsActive_SelfNotInRankMap(t *testing.T) {
 	assert.False(t, delayApplied)
 }
 
-// TestEnsureHAState_DelinquencyBypass_Enabled verifies that when failover.delinquency_bypass
-// is true and the active peer is declared delinquent, ensureHAState proceeds past the
-// leaderless-sample threshold check even when LeaderlessSamplesCount is below threshold.
-//
-// Observable evidence of bypass: ensureHAState reaches the ensurePassive path
-// (self not in gossip, other peers visible) and updates cache to "becoming_passive",
-// rather than returning early with "no failover required".
-func TestEnsureHAState_DelinquencyBypass_Enabled(t *testing.T) {
-	cfg := createTestConfig()
-	cfg.Failover.LeaderlessSamplesThreshold = 3
-	cfg.Failover.DelinquencyBypass = true
-
-	manager := NewManager(NewManagerOptions{Cfg: cfg, GetPublicIPFunc: mockPublicIPFunc})
-	require.NoError(t, manager.initialize())
-
-	// Freeze gossip state so Refresh() doesn't reset our seeded values.
-	manager.gossipState.SetRefreshNoOpForTest(true)
-
-	// Seed one peer that is NOT self — self (192.168.1.100) will be absent from gossip,
-	// causing isSelfNotInGossip()=true; HasPeers(selfIP)=true so ensurePassive() is reached.
-	seedGossipPeers(manager, map[string]gossip.PeerState{
-		"peer1": {IP: "192.168.1.101", Name: "peer1"},
-	})
-
-	// Network has declared the active peer delinquent.
-	manager.gossipState.SetActivePeerDelinquentForTest(true)
-
-	manager.ensureHAState()
-
-	// If the delinquency bypass fired, ensurePassive was called and cache reflects it.
-	state := manager.cache.GetState()
-	assert.Equal(t, "becoming_passive", state.FailoverStatus,
-		"delinquency bypass should trigger ensurePassive path, not return 'no failover required'")
-}
-
-// TestEnsureHAState_DelinquencyBypass_Disabled verifies that when failover.delinquency_bypass
-// is false (the default), a delinquent peer below the leaderless threshold does NOT trigger
-// a failover — the bypass is ignored and the normal threshold check governs.
-func TestEnsureHAState_DelinquencyBypass_Disabled(t *testing.T) {
-	cfg := createTestConfig()
-	cfg.Failover.LeaderlessSamplesThreshold = 3
-	cfg.Failover.DelinquencyBypass = false // explicit default
-
-	manager := NewManager(NewManagerOptions{Cfg: cfg, GetPublicIPFunc: mockPublicIPFunc})
-	require.NoError(t, manager.initialize())
-
-	manager.gossipState.SetRefreshNoOpForTest(true)
-	seedGossipPeers(manager, map[string]gossip.PeerState{
-		"peer1": {IP: "192.168.1.101", Name: "peer1"},
-	})
-	// Peer is delinquent, but bypass is disabled — should be treated as "active peer found".
-	manager.gossipState.SetActivePeerDelinquentForTest(true)
-
-	manager.ensureHAState()
-
-	state := manager.cache.GetState()
-	assert.Equal(t, "idle", state.FailoverStatus,
-		"delinquency bypass should not fire when failover.delinquency_bypass is false")
-}
-
-// TestEnsureHAState_BelowThreshold_NoDelinquency_NoFailover verifies that when
-// LeaderlessSamplesCount is below the threshold AND the active peer is NOT delinquent,
-// ensureHAState returns early without triggering any failover action.
-func TestEnsureHAState_BelowThreshold_NoDelinquency_NoFailover(t *testing.T) {
+// TestEnsureHAState_BelowThreshold_NoFailover verifies that when LeaderlessSamplesCount is
+// below the threshold, ensureHAState returns early without triggering any failover action.
+func TestEnsureHAState_BelowThreshold_NoFailover(t *testing.T) {
 	cfg := createTestConfig()
 	cfg.Failover.LeaderlessSamplesThreshold = 3
 
@@ -1204,52 +1141,7 @@ func TestEnsureHAState_BelowThreshold_NoDelinquency_NoFailover(t *testing.T) {
 	// function returned early without triggering a failover.
 	state := manager.cache.GetState()
 	assert.Equal(t, "idle", state.FailoverStatus,
-		"no failover should be triggered when below threshold and peer is not delinquent")
-}
-
-// TestEnsureHAState_DelinquencyBypass_Rank0_ProceedsToEnsureActive verifies the regression:
-// before the fix, a rank-0 node with delinquency_bypass=true and LeaderlessSamplesCount=1
-// (below threshold=3) was blocked by the LeaderlessSamplesBelowThreshold check —
-// GetActivePeer() would error and ensureHAState() returned without calling ensureActive().
-// After the fix (gate on delayApplied && count==0), rank-0 with no delay/no refresh skips
-// the check and proceeds all the way to ensureActive(), setting cache to "becoming_active".
-func TestEnsureHAState_DelinquencyBypass_Rank0_ProceedsToEnsureActive(t *testing.T) {
-	cfg := createTestConfig()
-	cfg.Failover.LeaderlessSamplesThreshold = 3
-	cfg.Failover.DelinquencyBypass = true
-	// rank-0 by IP: self (185.0.0.1) < peer (186.0.0.1)
-	selfIP := "185.0.0.1"
-	peerIP := "186.0.0.1"
-	cfg.Failover.Peers = map[string]config.Peer{
-		"peer1": {IP: peerIP, Name: "peer1"},
-	}
-
-	manager := NewManager(NewManagerOptions{Cfg: cfg, GetPublicIPFunc: func() (string, error) { return selfIP, nil }})
-	require.NoError(t, manager.initialize())
-
-	// Freeze gossip so seeded state persists across the ensureHAState call.
-	manager.gossipState.SetRefreshNoOpForTest(true)
-
-	// Self is in gossip (passive), peer is also in gossip (no one active).
-	// LeaderlessSamplesCount is 1 — below threshold=3 — simulating the first delinquency sample.
-	seedGossipPeers(manager, map[string]gossip.PeerState{
-		"test-validator": {IP: selfIP, Name: "test-validator", LastSeenActive: false},
-		"peer1":          {IP: peerIP, Name: "peer1", LastSeenActive: false},
-	})
-	manager.gossipState.LeaderlessSamplesCount = 1
-	manager.gossipState.SetActivePeerDelinquentForTest(true)
-
-	// Local state: healthy and healthy long enough to be a failover candidate.
-	manager.localState.SetForceHealthyForTest(true)
-	manager.localState.SetHealthySinceForTest(time.Now().Add(-time.Hour))
-
-	manager.ensureHAState()
-
-	// ensureActive() sets cache to "becoming_active". Reaching it proves the fix works:
-	// the old LeaderlessSamplesBelowThreshold check no longer aborts rank-0 takeovers.
-	state := manager.cache.GetState()
-	assert.Equal(t, "becoming_active", state.FailoverStatus,
-		"rank-0 delinquency bypass should proceed to ensureActive() regardless of leaderless count")
+		"no failover should be triggered when below threshold")
 }
 
 func TestObserveRecording_RecoveryRetention(t *testing.T) {

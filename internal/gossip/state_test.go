@@ -730,22 +730,17 @@ func TestRefresh_UndeclaredActivePeer_VotingBlocksFailover(t *testing.T) {
 }
 
 func TestRefresh_UndeclaredActivePeer_NotVotingAllowsFailover(t *testing.T) {
-	// Undeclared IP has the active pubkey but is NOT in vote accounts (not voting).
+	// Undeclared IP has the active pubkey, its votes are not landing while the cluster is live.
 	// Expected: configUndeclaredActivePeer is NOT set, leaderless counter increments.
-	server := newGossipMockRPCServer(t, map[string]interface{}{
+	state := newAlpenglowTestState(t, map[string]interface{}{
 		"getClusterNodes": []interface{}{
 			gossipClusterNode(testActivePubkey, testUndeclaredIP),
 		},
-		"getSlot":         100,
-		"getVoteAccounts": votingVoteAccountsResult([]string{}), // empty current - node not found
+		"getSlot":             testProcessedSlot,
+		"getVoteAccounts":     alpenglowVoteAccounts(testProcessedSlot-100, 1000, 9000, false),
+		"getMultipleAccounts": blsKeyAccounts(1, 2),
 	})
-
-	state := NewState(Options{
-		ClusterRPC:   rpc.NewClient("test", server.URL),
-		ActivePubkey: testActivePubkey,
-		SelfIP:       testSelfIP,
-		ConfigPeers:  config.Peers{"peer1": {IP: testDeclaredIP, Name: "peer1"}},
-	})
+	state.finalization = liveFinalization()
 
 	state.Refresh()
 
@@ -874,37 +869,7 @@ func TestRefresh_DeclaredActivePeer_NotRecordedAsUndeclared(t *testing.T) {
 	assert.True(t, activePeer.LastSeenActive)
 }
 
-// ---- tests for active peer delinquency detection ----
-
-// delinquentVoteAccountsResult returns a mock getVoteAccounts result with the given node pubkeys
-// in the delinquent list at the given lastVote slot.
-func delinquentVoteAccountsResult(delinquentNodePubkeys []string, lastVote uint64) map[string]interface{} {
-	delinquent := []map[string]interface{}{}
-	for _, pk := range delinquentNodePubkeys {
-		delinquent = append(delinquent, map[string]interface{}{
-			"nodePubkey":       pk,
-			"votePubkey":       "11111111111111111111111111111111",
-			"activatedStake":   1000000,
-			"epochVoteAccount": true,
-			"epochCredits":     []interface{}{},
-			"commission":       0,
-			"lastVote":         lastVote,
-			"rootSlot":         lastVote - 10,
-		})
-	}
-	return map[string]interface{}{
-		"current":    []interface{}{},
-		"delinquent": delinquent,
-	}
-}
-
-// balanceResult returns a mock getBalance result for the given lamport balance.
-func balanceResult(lamports uint64) map[string]interface{} {
-	return map[string]interface{}{
-		"context": map[string]interface{}{"slot": 500},
-		"value":   lamports,
-	}
-}
+// ---- tests for active peer not-voting detection ----
 
 func TestActivePeerIsDelinquent_FalseByDefault(t *testing.T) {
 	state := NewState(Options{
@@ -916,69 +881,35 @@ func TestActivePeerIsDelinquent_FalseByDefault(t *testing.T) {
 	assert.False(t, state.ActivePeerIsDelinquent())
 }
 
-func TestActivePeerIsDelinquent_SetOnGenuineDelinquency(t *testing.T) {
-	// Active peer is in gossip with the active pubkey, in the delinquent vote accounts list,
-	// with a balance above rent-exempt minimum → genuine delinquency, flag should be set.
-	server := newGossipMockRPCServer(t, map[string]interface{}{
+func TestActivePeerIsDelinquent_SetOnVoteLag(t *testing.T) {
+	// Active peer is in gossip with the active pubkey, its votes trail past the threshold
+	// while the cluster is live → flag should be set.
+	state := newAlpenglowTestState(t, map[string]interface{}{
 		"getClusterNodes": []interface{}{
 			gossipClusterNode(testActivePubkey, testDeclaredIP),
 		},
-		"getVoteAccounts": delinquentVoteAccountsResult([]string{testActivePubkey}, 100),
-		"getBalance":      balanceResult(10_000_000), // well above 890880 rent-exempt minimum
-		"getSlot":         500,
+		"getVoteAccounts":     alpenglowVoteAccounts(testProcessedSlot-100, 1000, 9000, false),
+		"getSlot":             testProcessedSlot,
+		"getMultipleAccounts": blsKeyAccounts(1, 2),
 	})
-
-	state := NewState(Options{
-		ClusterRPC:   rpc.NewClient("test", server.URL),
-		ActivePubkey: testActivePubkey,
-		SelfIP:       testSelfIP,
-		ConfigPeers:  config.Peers{"peer1": {IP: testDeclaredIP, Name: "peer1"}},
-	})
+	state.finalization = liveFinalization()
 
 	state.Refresh()
 
-	assert.True(t, state.ActivePeerIsDelinquent(), "delinquency flag should be set when network confirms peer is delinquent")
-	assert.Equal(t, 1, state.LeaderlessSamplesCount, "leaderless counter should increment for a delinquent peer")
-}
-
-func TestActivePeerIsDelinquent_NotSetForLowBalance(t *testing.T) {
-	// Active peer is delinquent but balance is below rent-exempt minimum → forgiven, flag NOT set.
-	server := newGossipMockRPCServer(t, map[string]interface{}{
-		"getClusterNodes": []interface{}{
-			gossipClusterNode(testActivePubkey, testDeclaredIP),
-		},
-		"getVoteAccounts": delinquentVoteAccountsResult([]string{testActivePubkey}, 100),
-		"getBalance":      balanceResult(500_000), // below 890880 rent-exempt minimum
-		"getSlot":         500,
-	})
-
-	state := NewState(Options{
-		ClusterRPC:   rpc.NewClient("test", server.URL),
-		ActivePubkey: testActivePubkey,
-		SelfIP:       testSelfIP,
-		ConfigPeers:  config.Peers{"peer1": {IP: testDeclaredIP, Name: "peer1"}},
-	})
-
-	state.Refresh()
-
-	assert.False(t, state.ActivePeerIsDelinquent(), "delinquency flag must not be set when peer is forgiven due to low balance")
+	assert.True(t, state.ActivePeerIsDelinquent(), "delinquency flag should be set when active peer's votes are not landing")
+	assert.Equal(t, 1, state.LeaderlessSamplesCount, "leaderless counter should increment for a not-voting peer")
 }
 
 func TestActivePeerIsDelinquent_NotSetWhenVoting(t *testing.T) {
-	// Active peer is in gossip and in the current (voting) list → healthy, flag NOT set.
-	server := newGossipMockRPCServer(t, map[string]interface{}{
+	// Active peer is in gossip and voting within the threshold → healthy, flag NOT set.
+	state := newAlpenglowTestState(t, map[string]interface{}{
 		"getClusterNodes": []interface{}{
 			gossipClusterNode(testActivePubkey, testDeclaredIP),
 		},
-		"getVoteAccounts": votingVoteAccountsResult([]string{testActivePubkey}),
+		"getVoteAccounts": alpenglowVoteAccounts(testProcessedSlot-10, 1000, 9000, false),
+		"getSlot":         testProcessedSlot,
 	})
-
-	state := NewState(Options{
-		ClusterRPC:   rpc.NewClient("test", server.URL),
-		ActivePubkey: testActivePubkey,
-		SelfIP:       testSelfIP,
-		ConfigPeers:  config.Peers{"peer1": {IP: testDeclaredIP, Name: "peer1"}},
-	})
+	state.finalization = liveFinalization()
 
 	state.Refresh()
 
@@ -987,52 +918,36 @@ func TestActivePeerIsDelinquent_NotSetWhenVoting(t *testing.T) {
 }
 
 func TestActivePeerIsDelinquent_ResetOnNextRefresh(t *testing.T) {
-	// First Refresh: peer delinquent → flag set.
+	// First Refresh: peer not voting → flag set.
 	// Second Refresh: peer back to voting → flag cleared.
-	delinquentServer := newGossipMockRPCServer(t, map[string]interface{}{
-		"getClusterNodes": []interface{}{gossipClusterNode(testActivePubkey, testDeclaredIP)},
-		"getVoteAccounts": delinquentVoteAccountsResult([]string{testActivePubkey}, 100),
-		"getBalance":      balanceResult(10_000_000),
-		"getSlot":         500,
-	})
-	votingServer := newGossipMockRPCServer(t, map[string]interface{}{
-		"getClusterNodes": []interface{}{gossipClusterNode(testActivePubkey, testDeclaredIP)},
-		"getVoteAccounts": votingVoteAccountsResult([]string{testActivePubkey}),
-	})
-
-	state := NewState(Options{
-		ClusterRPC:   rpc.NewClient("test", delinquentServer.URL),
-		ActivePubkey: testActivePubkey,
-		SelfIP:       testSelfIP,
-		ConfigPeers:  config.Peers{"peer1": {IP: testDeclaredIP, Name: "peer1"}},
-	})
+	responses := map[string]interface{}{
+		"getClusterNodes":     []interface{}{gossipClusterNode(testActivePubkey, testDeclaredIP)},
+		"getVoteAccounts":     alpenglowVoteAccounts(testProcessedSlot-100, 1000, 9000, false),
+		"getSlot":             testProcessedSlot,
+		"getMultipleAccounts": blsKeyAccounts(1, 2),
+	}
+	state := newAlpenglowTestState(t, responses)
+	state.finalization = liveFinalization()
 
 	state.Refresh()
-	assert.True(t, state.ActivePeerIsDelinquent(), "flag should be set after delinquent refresh")
+	assert.True(t, state.ActivePeerIsDelinquent(), "flag should be set after not-voting refresh")
 
-	// switch to the voting server and refresh again; clear cache so it re-discovers the vote account
-	state.clusterRPC = rpc.NewClient("test", votingServer.URL)
-	clear(state.votePubkeyCache)
+	responses["getVoteAccounts"] = alpenglowVoteAccounts(testProcessedSlot-5, 1000, 9000, false)
 	state.Refresh()
 	assert.False(t, state.ActivePeerIsDelinquent(), "flag should be cleared after peer resumes voting")
 }
 
 func TestRefresh_NotVotingActivePeerIsTrackedButLeaderless(t *testing.T) {
-	// The declared peer holds the active identity in gossip but the network declares it delinquent.
-	server := newGossipMockRPCServer(t, map[string]interface{}{
+	// The declared peer holds the active identity in gossip but its votes are not landing.
+	state := newAlpenglowTestState(t, map[string]interface{}{
 		"getClusterNodes": []interface{}{
 			gossipClusterNode(testActivePubkey, testDeclaredIP),
 		},
-		"getVoteAccounts": delinquentVoteAccountsResult([]string{testActivePubkey}, 100),
-		"getBalance":      balanceResult(10_000_000),
-		"getSlot":         500,
+		"getVoteAccounts":     alpenglowVoteAccounts(testProcessedSlot-100, 1000, 9000, false),
+		"getSlot":             testProcessedSlot,
+		"getMultipleAccounts": blsKeyAccounts(1, 2),
 	})
-	state := NewState(Options{
-		ClusterRPC:   rpc.NewClient("test", server.URL),
-		ActivePubkey: testActivePubkey,
-		SelfIP:       testSelfIP,
-		ConfigPeers:  config.Peers{"peer1": {IP: testDeclaredIP, Name: "peer1"}},
-	})
+	state.finalization = liveFinalization()
 
 	state.Refresh()
 
@@ -1051,22 +966,17 @@ func TestRefresh_NotVotingActivePeerResetWhenVoting(t *testing.T) {
 		"getClusterNodes": []interface{}{
 			gossipClusterNode(testActivePubkey, testDeclaredIP),
 		},
-		"getVoteAccounts": delinquentVoteAccountsResult([]string{testActivePubkey}, 100),
-		"getBalance":      balanceResult(10_000_000),
-		"getSlot":         500,
+		"getVoteAccounts":     alpenglowVoteAccounts(testProcessedSlot-100, 1000, 9000, false),
+		"getSlot":             testProcessedSlot,
+		"getMultipleAccounts": blsKeyAccounts(1, 2),
 	}
-	server := newGossipMockRPCServer(t, responses)
-	state := NewState(Options{
-		ClusterRPC:   rpc.NewClient("test", server.URL),
-		ActivePubkey: testActivePubkey,
-		SelfIP:       testSelfIP,
-		ConfigPeers:  config.Peers{"peer1": {IP: testDeclaredIP, Name: "peer1"}},
-	})
+	state := newAlpenglowTestState(t, responses)
+	state.finalization = liveFinalization()
 	state.Refresh()
 	_, ok := state.NotVotingActivePeer()
 	require.True(t, ok)
 
-	responses["getVoteAccounts"] = votingVoteAccountsResult([]string{testActivePubkey})
+	responses["getVoteAccounts"] = alpenglowVoteAccounts(testProcessedSlot-5, 1000, 9000, false)
 	state.Refresh()
 
 	_, ok = state.NotVotingActivePeer()

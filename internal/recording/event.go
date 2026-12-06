@@ -21,7 +21,7 @@ type ConfigSnapshot struct {
 	PollIntervalDuration               string  `json:"poll_interval_duration"`
 	LeaderlessSamplesThreshold         int     `json:"leaderless_samples_threshold"`
 	LeaderlessConfirmationPollDuration string  `json:"leaderless_confirmation_poll_duration"`
-	DelinquencyBypass                  bool    `json:"delinquency_bypass"`
+	DelinquencyBypass                  bool    `json:"delinquency_bypass,omitempty"`
 	DelinquentSlotDistanceOverride     *uint64 `json:"delinquent_slot_distance_override,omitempty"`
 	// Fields below were added in schema v3.
 	ConsensusMode               string  `json:"consensus_mode,omitempty"`

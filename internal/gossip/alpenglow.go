@@ -7,7 +7,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/sol-strategies/solana-validator-ha/internal/consensus"
 	"github.com/sol-strategies/solana-validator-ha/internal/rpc"
 	solana "github.com/solana-foundation/solana-go/v2"
 	solanagorpc "github.com/solana-foundation/solana-go/v2/rpc"
@@ -19,10 +18,6 @@ const (
 	LeaderlessReasonGossipAbsent = "gossip_absent"
 	// LeaderlessReasonVoteLag means the active's Alpenglow votes stopped landing.
 	LeaderlessReasonVoteLag = "vote_lag"
-	// LeaderlessReasonNoVoteAccount means the active identity has no vote account (TowerBFT).
-	LeaderlessReasonNoVoteAccount = "no_vote_account"
-	// LeaderlessReasonDelinquent means the active is delinquent (TowerBFT).
-	LeaderlessReasonDelinquent = "delinquent"
 )
 
 // Reasons the active's missing votes were not held against it, because a failover could not help.
@@ -54,27 +49,20 @@ type AlpenglowSignals struct {
 	FinalizedSlot uint64
 	// ClusterLive is true when the finalized slot advanced within the configured stall duration.
 	ClusterLive bool
-	// InWarmup is true until the cluster finalizes far enough past the Alpenglow genesis slot.
-	InWarmup bool
 	// NetworkStakeRatio is the share of stake that is current. Only set when NetworkStakeRatioKnown.
 	NetworkStakeRatio      float64
 	NetworkStakeRatioKnown bool
 }
 
-// AlpenglowSignals returns the signals from the last Refresh. ok is false outside the Alpenglow
-// phase, where they are not tracked.
-func (p *State) AlpenglowSignals() (signals AlpenglowSignals, ok bool) {
-	if p.consensus.Phase != consensus.PhaseAlpenglow {
-		return AlpenglowSignals{}, false
-	}
+// AlpenglowSignals returns the cluster-health signals from the last Refresh.
+func (p *State) AlpenglowSignals() AlpenglowSignals {
 	now := p.now()
 	return AlpenglowSignals{
 		FinalizedSlot:          p.finalization.maxSlot,
 		ClusterLive:            p.finalization.isLive(now, p.alpenglowCfg.FinalizationStallDuration),
-		InWarmup:               p.inAlpenglowWarmup(),
 		NetworkStakeRatio:      p.stakeRatio.value,
 		NetworkStakeRatioKnown: p.stakeRatio.isFresh(now, p.alpenglowCfg.NetworkStakeCheckIntervalDuration),
-	}, true
+	}
 }
 
 // finalizationTracker keeps the highest finalized slot seen and when it last advanced. Taking
@@ -159,29 +147,9 @@ func (p *State) refreshAlpenglowSignals(ctx context.Context) {
 	p.stakeRatio = stakeRatioSample{value: ratio, computedAt: now}
 }
 
-// inAlpenglowWarmup reports whether the cluster has not yet finalized far enough past the
-// Alpenglow genesis slot. Certificates only cover slots after it, so everyone's last vote stalls
-// around the switch. Without a known genesis slot there is nothing to wait for.
-func (p *State) inAlpenglowWarmup() bool {
-	if p.consensus.GenesisSlot == 0 {
-		return false
-	}
-	return p.finalization.maxSlot <= p.consensus.GenesisSlot+p.alpenglowCfg.WarmupSlots
-}
-
-// isActiveNodeVoting judges whether the node holding the active identity is voting, using the
-// evidence the current consensus phase supports.
+// isActiveNodeVoting judges whether the node holding the active identity is voting under Alpenglow.
 func (p *State) isActiveNodeVoting(node solanagorpc.GetClusterNodesResult) bool {
-	switch {
-	case p.consensus.Phase == consensus.PhaseTower:
-		return p.isNodeActiveAndVoting(node)
-	case p.consensus.Phase == consensus.PhaseAlpenglow && !p.inAlpenglowWarmup():
-		return p.applyAlpenglowVerdict(node, p.evaluateAlpenglowVoting(node))
-	default:
-		// While the phase is unknown, during the migration and during the Alpenglow warm-up,
-		// votes stop landing for every validator, so only gossip presence is trusted.
-		return true
-	}
+	return p.applyAlpenglowVerdict(node, p.evaluateAlpenglowVoting(node))
 }
 
 // alpenglowVerdict is the outcome of judging a node by the Alpenglow vote rule.

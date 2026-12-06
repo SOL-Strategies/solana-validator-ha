@@ -234,20 +234,6 @@ func (c *Client) GetVoteAccounts(ctx context.Context, opts *rpc.GetVoteAccountsO
 	})
 }
 
-// GetBalance gets the balance from the first working RPC client
-func (c *Client) GetBalance(ctx context.Context, pubkey solana.PublicKey) (*rpc.GetBalanceResult, error) {
-	return executeWithRetry(c, ctx, rpcOperation[*rpc.GetBalanceResult]{
-		name: "GetBalance",
-		execute: func(client *rpc.Client, ctx context.Context) (*rpc.GetBalanceResult, error) {
-			result, err := client.GetBalance(ctx, pubkey, rpc.CommitmentProcessed)
-			if err != nil {
-				return nil, err
-			}
-			return result, nil
-		},
-	})
-}
-
 // GetSlot gets the current slot from the first working RPC client
 func (c *Client) GetSlot(ctx context.Context) (uint64, error) {
 	return executeWithRetry(c, ctx, rpcOperation[uint64]{
@@ -303,90 +289,6 @@ func (c *Client) GetSlotWithCommitment(ctx context.Context, commitment rpc.Commi
 			return client.GetSlot(ctx, commitment)
 		},
 	})
-}
-
-// AgGenesisCert is the part of an Alpenglow genesis certificate this client needs.
-// Blocks after Block.Slot are produced under Alpenglow consensus.
-type AgGenesisCert struct {
-	Block struct {
-		Slot uint64 `json:"slot"`
-	} `json:"block"`
-}
-
-// GetAgGenesisCert calls getAgGenesisCert. It returns nil while the cluster has not yet
-// switched to Alpenglow. When no endpoint implements the method, the error wraps
-// ErrMethodNotFound.
-func (c *Client) GetAgGenesisCert(ctx context.Context) (*AgGenesisCert, error) {
-	return executeWithRetry(c, ctx, rpcOperation[*AgGenesisCert]{
-		name: "GetAgGenesisCert",
-		execute: func(client *rpc.Client, ctx context.Context) (*AgGenesisCert, error) {
-			var cert *AgGenesisCert
-			if err := client.RPCCallForInto(ctx, &cert, "getAgGenesisCert", nil); err != nil {
-				return nil, err
-			}
-			// Slot 0 is the cluster's genesis block, never an Alpenglow genesis. Seeing it means the
-			// endpoint answered with something other than a certificate.
-			if cert != nil && cert.Block.Slot == 0 {
-				return nil, fmt.Errorf("getAgGenesisCert returned a certificate without a block slot")
-			}
-			return cert, nil
-		},
-	})
-}
-
-// FeatureStatus is the activation state of a feature gate account.
-type FeatureStatus struct {
-	Activated bool
-	// ActivatedAt is the slot the feature activated at. It is only set when Activated is true.
-	ActivatedAt uint64
-}
-
-// GetFeatureStatus reads a feature gate account at finalized commitment. A feature whose
-// account does not exist yet, or is not owned by the feature program, is reported as not
-// activated - the same rule the runtime applies. Anyone can send lamports to a feature address
-// before activation, which leaves an empty system-owned account there (mainnet-beta's Alpenglow
-// gate is one).
-func (c *Client) GetFeatureStatus(ctx context.Context, feature solana.PublicKey) (FeatureStatus, error) {
-	return executeWithRetry(c, ctx, rpcOperation[FeatureStatus]{
-		name: "GetFeatureStatus",
-		execute: func(client *rpc.Client, ctx context.Context) (FeatureStatus, error) {
-			result, err := client.GetAccountInfoWithOpts(ctx, feature, &rpc.GetAccountInfoOpts{
-				Encoding:   solana.EncodingBase64,
-				Commitment: rpc.CommitmentFinalized,
-			})
-			if errors.Is(err, rpc.ErrNotFound) {
-				return FeatureStatus{}, nil
-			}
-			if err != nil {
-				return FeatureStatus{}, err
-			}
-			if !result.Value.Owner.Equals(solana.FeatureProgramID) {
-				return FeatureStatus{}, nil
-			}
-			return decodeFeatureStatus(result.Value.Data.GetBinary())
-		},
-	})
-}
-
-// decodeFeatureStatus decodes the bincode layout of a feature account,
-// Feature { activated_at: Option<u64> }: a 0 byte for None, or a 1 byte followed by a
-// little-endian u64 slot.
-func decodeFeatureStatus(data []byte) (FeatureStatus, error) {
-	const someLen = 1 + 8
-	if len(data) == 0 {
-		return FeatureStatus{}, fmt.Errorf("feature account data is empty")
-	}
-	switch data[0] {
-	case 0:
-		return FeatureStatus{}, nil
-	case 1:
-		if len(data) < someLen {
-			return FeatureStatus{}, fmt.Errorf("feature account data is %d bytes, want at least %d", len(data), someLen)
-		}
-		return FeatureStatus{Activated: true, ActivatedAt: binary.LittleEndian.Uint64(data[1:someLen])}, nil
-	default:
-		return FeatureStatus{}, fmt.Errorf("feature account data has invalid option tag %d", data[0])
-	}
 }
 
 // VoteLag is a vote account's last vote together with the processed slot, both read from the
