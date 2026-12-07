@@ -94,6 +94,8 @@ func TestEnsureHAState_ReportsClusterRPCOutageWithoutActing(t *testing.T) {
 				map[string]any{"pubkey": passivePubkey, "gossip": selfIP + ":8001"},
 				map[string]any{"pubkey": activePubkey, "gossip": "185.0.0.2:8001"},
 			}
+		case "getSlot":
+			result = uint64(1000)
 		case "getVoteAccounts":
 			result = map[string]any{"current": []any{}, "delinquent": []any{}}
 		default:
