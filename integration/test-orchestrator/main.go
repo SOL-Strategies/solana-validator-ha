@@ -41,13 +41,10 @@ type Step struct {
 	Duration string `yaml:"duration,omitempty"`
 
 	// used by: set_active, disconnect, reconnect, set_unhealthy, set_healthy, set_vote_lag,
-	// set_local_genesis, assert_metric
+	// assert_metric
 	Target string `yaml:"target,omitempty"`
 
-	// used by: set_phase (tower, migrating or alpenglow)
-	Phase string `yaml:"phase,omitempty"`
-
-	// used by: set_vote_lag (slots), set_local_genesis (slot, 0 for none)
+	// used by: set_vote_lag (slots)
 	Value uint64 `yaml:"value,omitempty"`
 
 	// used by: assert, assert_metric
@@ -123,7 +120,6 @@ func loadScenarios(dir string) ([]Scenario, error) {
 type mockAction struct {
 	Action string `json:"action"`
 	Target string `json:"target"`
-	Phase  string `json:"phase,omitempty"`
 	Value  uint64 `json:"value,omitempty"`
 }
 
@@ -208,10 +204,10 @@ func (o *Orchestrator) executeStep(step Step) error {
 		return nil
 
 	case "set_active", "disconnect", "reconnect", "set_unhealthy", "set_healthy",
-		"set_phase", "set_vote_lag", "stall_finalization", "resume_finalization",
-		"set_local_genesis", "exclude_vote_account", "include_vote_account",
+		"set_vote_lag", "stall_finalization", "resume_finalization",
+		"exclude_vote_account", "include_vote_account",
 		"remove_bls_key", "restore_bls_key", "fail_cluster_rpc", "isolate", "restore_network":
-		return o.callAction(mockAction{Action: step.Action, Target: step.Target, Phase: step.Phase, Value: step.Value})
+		return o.callAction(mockAction{Action: step.Action, Target: step.Target, Value: step.Value})
 
 	case "assert":
 		return o.executeAssert(step)

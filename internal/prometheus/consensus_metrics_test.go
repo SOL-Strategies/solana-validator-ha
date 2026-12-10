@@ -61,32 +61,11 @@ func newConsensusTestMetrics(state cache.State) (*Metrics, *cache.Cache) {
 	return New(Options{Config: createTestConfig(), Logger: createTestLogger(), Cache: c}), c
 }
 
-func TestRefreshMetrics_ConsensusPhase(t *testing.T) {
-	m, _ := newConsensusTestMetrics(cache.State{ConsensusPhase: "tower"})
-	m.RefreshMetrics()
-	families := gatherByName(t, m)
-
-	for phase, want := range map[string]float64{"unknown": 0, "tower": 1, "migrating": 0, "alpenglow": 0} {
-		got := metricValue(t, families[metricsNamespacePrefix+"consensus_phase"], map[string]string{"phase": phase})
-		if got != want {
-			t.Errorf("consensus_phase{phase=%q} = %g, want %g", phase, got, want)
-		}
-	}
-	for _, name := range []string{"active_vote_lag_slots", "local_alpenglow_genesis_match", "cluster_finalized_slot", "cluster_live", "network_current_stake_ratio"} {
-		if family, ok := families[metricsNamespacePrefix+name]; ok {
-			t.Errorf("%s is exported outside the Alpenglow phase: %v", name, family)
-		}
-	}
-}
-
 func TestRefreshMetrics_AlpenglowSignals(t *testing.T) {
 	lag := uint64(12)
 	m, c := newConsensusTestMetrics(cache.State{
-		ConsensusPhase:       "alpenglow",
-		AlpenglowGenesisSlot: 6000,
-		ActiveVoteLagSlots:   &lag,
+		ActiveVoteLagSlots: &lag,
 		Alpenglow: &cache.AlpenglowState{
-			LocalGenesisMatch:      true,
 			FinalizedSlot:          7000,
 			ClusterLive:            true,
 			NetworkStakeRatio:      0.95,
@@ -97,15 +76,18 @@ func TestRefreshMetrics_AlpenglowSignals(t *testing.T) {
 	families := gatherByName(t, m)
 
 	for name, want := range map[string]float64{
-		"alpenglow_genesis_slot":        6000,
-		"active_vote_lag_slots":         12,
-		"local_alpenglow_genesis_match": 1,
-		"cluster_finalized_slot":        7000,
-		"cluster_live":                  1,
-		"network_current_stake_ratio":   0.95,
+		"active_vote_lag_slots":       12,
+		"cluster_finalized_slot":      7000,
+		"cluster_live":                1,
+		"network_current_stake_ratio": 0.95,
 	} {
 		if got := metricValue(t, families[metricsNamespacePrefix+name], nil); got != want {
 			t.Errorf("%s = %g, want %g", name, got, want)
+		}
+	}
+	for _, removed := range []string{"consensus_phase", "alpenglow_genesis_slot", "local_alpenglow_genesis_match"} {
+		if _, ok := families[metricsNamespacePrefix+removed]; ok {
+			t.Errorf("removed metric %s is still exported", removed)
 		}
 	}
 

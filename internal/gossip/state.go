@@ -10,7 +10,6 @@ import (
 
 	"github.com/charmbracelet/log"
 	"github.com/sol-strategies/solana-validator-ha/internal/config"
-	"github.com/sol-strategies/solana-validator-ha/internal/consensus"
 	"github.com/sol-strategies/solana-validator-ha/internal/logging"
 	"github.com/sol-strategies/solana-validator-ha/internal/rpc"
 	solana "github.com/solana-foundation/solana-go/v2"
@@ -44,19 +43,17 @@ type State struct {
 	logger                         *log.Logger
 	missingGossipIPs               []string
 	lastActivePeer                 PeerState
-	activePeerLastSeenAt           time.Time
-	LeaderlessSamplesCount         int
-	delinquentSlotDistanceOverride config.DelinquentSlotDistanceOverride
-	lastRefreshHadRPCError         bool
-	configUndeclaredActivePeer     PeerState
+	activePeerLastSeenAt       time.Time
+	LeaderlessSamplesCount     int
+	lastRefreshHadRPCError     bool
+	configUndeclaredActivePeer PeerState
 	// notVotingActivePeer is the config-declared peer that held the active identity in gossip
 	// during the last Refresh while its votes were not landing. Such a peer is left out of the
 	// peer states so the sample counts as leaderless. Zero when there is none.
 	notVotingActivePeer PeerState
 	// activePeerDelinquent is set to true during Refresh when the active peer is found in gossip
-	// but is declared delinquent by the network (via getVoteAccounts) and the delinquency is NOT
-	// due to low balance. In the Alpenglow phase it is set when the active's vote lag exceeds
-	// failover.alpenglow.vote_lag_slots_threshold instead. It is reset at the start of every Refresh.
+	// but its vote lag exceeds failover.alpenglow.vote_lag_slots_threshold. It is reset at the
+	// start of every Refresh.
 	activePeerDelinquent bool
 	// lastDelinquencyDetail holds slot-distance info from the most recent delinquency detection.
 	// Reset to nil at the start of every Refresh.
@@ -73,8 +70,6 @@ type State struct {
 	// skipRefreshForTest, when true, makes Refresh a no-op so tests can seed state manually.
 	skipRefreshForTest bool
 
-	// consensus is the cluster's consensus phase, which decides what counts as voting evidence.
-	consensus    consensus.View
 	alpenglowCfg config.Alpenglow
 	finalization finalizationTracker
 	stakeRatio   stakeRatioSample
@@ -117,37 +112,28 @@ type PeerState struct {
 
 // Options are the options for peers state
 type Options struct {
-	ClusterRPC                     *rpc.Client
-	DelinquentSlotDistanceOverride config.DelinquentSlotDistanceOverride
-	ActivePubkey                   string
-	SelfIP                         string
-	ConfigPeers                    config.Peers
-	LogPrefix                      string
-	Alpenglow                      config.Alpenglow
+	ClusterRPC   *rpc.Client
+	ActivePubkey string
+	SelfIP       string
+	ConfigPeers  config.Peers
+	LogPrefix    string
+	Alpenglow    config.Alpenglow
 }
 
 // NewState creates a new gossip state
 func NewState(opts Options) *State {
 	return &State{
-		logger:                         logging.New(opts.LogPrefix, "gossip_state"),
-		clusterRPC:                     opts.ClusterRPC,
-		activePubkey:                   opts.ActivePubkey,
-		selfIP:                         opts.SelfIP,
-		configPeers:                    opts.ConfigPeers,
-		peerStatesByName:               make(map[string]PeerState),
-		peerLastSeenAtByName:           make(map[string]time.Time),
-		votePubkeyCache:                make(map[string]solana.PublicKey),
-		delinquentSlotDistanceOverride: opts.DelinquentSlotDistanceOverride,
-		consensus:                      consensus.View{Phase: consensus.PhaseTower},
-		alpenglowCfg:                   opts.Alpenglow,
-		now:                            time.Now,
+		logger:               logging.New(opts.LogPrefix, "gossip_state"),
+		clusterRPC:           opts.ClusterRPC,
+		activePubkey:         opts.ActivePubkey,
+		selfIP:               opts.SelfIP,
+		configPeers:          opts.ConfigPeers,
+		peerStatesByName:     make(map[string]PeerState),
+		peerLastSeenAtByName: make(map[string]time.Time),
+		votePubkeyCache:      make(map[string]solana.PublicKey),
+		alpenglowCfg:         opts.Alpenglow,
+		now:                  time.Now,
 	}
-}
-
-// SetConsensusView sets the consensus phase the next Refresh judges voting evidence by.
-// A new State assumes TowerBFT until told otherwise.
-func (p *State) SetConsensusView(view consensus.View) {
-	p.consensus = view
 }
 
 // Refresh the state of peers as seen by the solana network
@@ -183,9 +169,7 @@ func (p *State) Refresh() {
 	}
 	p.lastRefreshHadRPCError = false
 
-	if p.consensus.Phase == consensus.PhaseAlpenglow {
-		p.refreshAlpenglowSignals(context.Background())
-	}
+	p.refreshAlpenglowSignals(context.Background())
 
 	p.logger.Debug("looking for peers in gossip",
 		"cluster_nodes_count", len(clusterNodes),
@@ -523,149 +507,6 @@ func (p *State) cacheVotePubkey(voteAccount solanagorpc.VoteAccountsResult) {
 	}
 	p.votePubkeyCache[identityKey] = voteAccount.VotePubkey
 	p.logger.Debug("cached vote account pubkey", "vote_pubkey", voteAccount.VotePubkey.String(), "identity", identityKey)
-}
-
-// isNodeActiveAndVoting returns true if the node is active and voting.
-// On the first call for a given identity pubkey, getVoteAccounts is called unfiltered and the
-// discovered vote pubkey is cached. Subsequent calls use the votePubkey filter, reducing the
-// response from ~1500 entries to 1. If a filtered call returns empty (e.g. after a key rotation),
-// the cache entry is cleared and the call falls back to unfiltered for that cycle.
-func (p *State) isNodeActiveAndVoting(node solanagorpc.GetClusterNodesResult) bool {
-	// Agave default: DELINQUENT_VALIDATOR_SLOT_DISTANCE = 128 — used by getVoteAccounts when no delinquentSlotDistance is passed.
-	// https://github.com/anza-xyz/agave/blob/master/rpc-client-types/src/request.rs
-	// Since Agave v2.0, --health-check-slot-distance also defaults to 128 via the same constant:
-	// https://github.com/anza-xyz/agave/blob/master/validator/src/commands/run/args/json_rpc_config.rs
-	// Both thresholds agree under TowerBFT only; this function is not used in the Alpenglow phase,
-	// where getHealth compares against the finalized slot instead. This variable is only used for the log line below;
-	// opts.DelinquentSlotDistance is only set when the override is enabled.
-	delinquentSlotDistance := uint64(128)
-	identityKey := node.Pubkey.String()
-
-	buildOpts := func(votePubkey *solana.PublicKey) solanagorpc.GetVoteAccountsOpts {
-		opts := solanagorpc.GetVoteAccountsOpts{
-			Commitment: solanagorpc.CommitmentProcessed,
-			VotePubkey: votePubkey,
-		}
-		if p.delinquentSlotDistanceOverride.Enabled {
-			delinquentSlotDistance = p.delinquentSlotDistanceOverride.Value
-			opts.DelinquentSlotDistance = &p.delinquentSlotDistanceOverride.Value
-		}
-		return opts
-	}
-
-	// attempt a filtered call if we have a cached vote pubkey for this identity
-	var voteAccounts *solanagorpc.GetVoteAccountsResult
-	if cached, ok := p.votePubkeyCache[identityKey]; ok {
-		opts := buildOpts(&cached)
-		result, err := p.clusterRPC.GetVoteAccounts(context.Background(), &opts)
-		if err != nil {
-			p.logger.Error("failed to get vote accounts", "error", err)
-			return true // forgive rpc error and assume innocence lest we trigger a false-positive failover
-		}
-		if len(result.Current) == 0 && len(result.Delinquent) == 0 {
-			// cached vote pubkey is stale (key rotation?) - clear and fall back to unfiltered
-			p.logger.Warn("cached vote pubkey returned empty result, re-discovering", "identity_pubkey", identityKey)
-			delete(p.votePubkeyCache, identityKey)
-		} else {
-			voteAccounts = result
-		}
-	}
-
-	// unfiltered call - used on first call or after cache eviction; also discovers and caches vote pubkey
-	if voteAccounts == nil {
-		opts := buildOpts(nil)
-		result, err := p.clusterRPC.GetVoteAccounts(context.Background(), &opts)
-		if err != nil {
-			p.logger.Error("failed to get vote accounts", "error", err)
-			return true // forgive rpc error and assume innocence lest we trigger a false-positive failover
-		}
-		voteAccounts = result
-	}
-
-	// if the node is in the delinquent list - it is not voting, but forgive delinquency due to low balance
-	// because failing over in this case definitely won't fix things anyway
-	for _, delinquentVoteAccount := range voteAccounts.Delinquent {
-		if !delinquentVoteAccount.NodePubkey.Equals(node.Pubkey) {
-			continue
-		}
-
-		p.cacheVotePubkey(delinquentVoteAccount)
-
-		// ok we might be legit delinquent but let's check if the node's identity balance is below the rent-exempt balance
-		balance, err := p.clusterRPC.GetBalance(context.Background(), delinquentVoteAccount.NodePubkey)
-		if err != nil {
-			p.logger.Error("failed to get balance", "error", err)
-			return true // forgive rpc error and assume innocence lest we trigger a false-positive failover
-		}
-		// rent exempt min is 890880 lamports
-		if balance.Value <= 890880 {
-			p.logger.Error("‼️ node is delinquent from balance being below rent-exempt minimum - assuming still active to not trigger a false-positive failover - FIX balance pronto!",
-				"gossip_address", *node.Gossip,
-				"pubkey", node.Pubkey.String(),
-				"balance", balance.Value,
-			)
-			return true
-		}
-
-		// ohhh shit! we're delinquent - snitch on this guy!
-		label := p.nodeLabel(node)
-		distanceStr := fmt.Sprintf("behind %d slots or more", delinquentSlotDistance)
-		if currentSlot, err := p.clusterRPC.GetSlot(context.Background()); err == nil {
-			distance := currentSlot - delinquentVoteAccount.LastVote
-			distanceStr = fmt.Sprintf("behind %d slots >= %d slots allowed", distance, delinquentSlotDistance)
-			p.lastDelinquencyDetail = &DelinquencyDetail{
-				LastVoteSlot:    delinquentVoteAccount.LastVote,
-				CurrentSlot:     currentSlot,
-				SlotDistance:    distance,
-				AllowedDistance: delinquentSlotDistance,
-			}
-		}
-		p.logger.Error(fmt.Sprintf("‼️ %s delinquent (%s)", label, distanceStr),
-			"last_voted_at_slot", delinquentVoteAccount.LastVote,
-		)
-		if p.lastDelinquencyDetail != nil {
-			p.activeVoteLag = p.lastDelinquencyDetail.SlotDistance
-			p.activeVoteLagKnown = true
-		}
-		p.leaderlessReason = LeaderlessReasonDelinquent
-		// signal to ensureHAState that the network has authoritatively confirmed this peer is
-		// delinquent — failover can bypass the leaderless sample threshold
-		p.activePeerDelinquent = true
-		return false
-	}
-
-	// good good, node is not delinquent, let's see if it is voting
-	var nodeVoteAccount *solanagorpc.VoteAccountsResult
-	found := false
-
-	for _, voteAccount := range voteAccounts.Current {
-		if !voteAccount.NodePubkey.Equals(node.Pubkey) {
-			continue
-		}
-		p.cacheVotePubkey(voteAccount)
-		found = true
-		nodeVoteAccount = &voteAccount
-		break
-	}
-
-	// if we didn't find our node - we're definitely inactive and not voting
-	if !found {
-		p.logger.Warn("no current or delinquent vote account found for node",
-			"gossip_address", *node.Gossip,
-			"pubkey", node.Pubkey.String(),
-		)
-		p.leaderlessReason = LeaderlessReasonNoVoteAccount
-		return false
-	}
-
-	p.logger.Debug("node found in current vote accounts",
-		"gossip_address", *node.Gossip,
-		"pubkey", node.Pubkey.String(),
-		"vote_account_pubkey", nodeVoteAccount.VotePubkey.String(),
-		"last_voted_at_slot", nodeVoteAccount.LastVote,
-	)
-
-	return true
 }
 
 // LeaderlessReason returns why the last Refresh found no active peer: one of the

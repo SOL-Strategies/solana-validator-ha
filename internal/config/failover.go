@@ -27,19 +27,18 @@ type Failover struct {
 	PollIntervalDuration               time.Duration `koanf:"poll_interval_duration"`
 	LeaderlessSamplesThreshold         int           `koanf:"leaderless_samples_threshold"`
 	LeaderlessConfirmationPollDuration time.Duration `koanf:"leaderless_confirmation_poll_duration"`
-	// DelinquencyBypass, when true, skips the leaderless sample threshold if the active peer is
-	// declared delinquent by the network (and not due to low balance). Default false.
-	// ⚠️ See "Delinquency Fast-Path" in the README for the fork-recovery risk before enabling.
+	// DelinquencyBypass is deprecated and ignored; retained only to emit a startup warning.
 	DelinquencyBypass              bool                           `koanf:"delinquency_bypass"`
 	TakeoverJitterDuration         time.Duration                  `koanf:"takeover_jitter_duration"`
 	Priority                       *int                           `koanf:"priority"`
 	Active                         Role                           `koanf:"active"`
 	Passive                        Role                           `koanf:"passive"`
 	Peers                          Peers                          `koanf:"peers"`
+	// DelinquentSlotDistanceOverride is deprecated and ignored; retained only to emit a startup warning.
 	DelinquentSlotDistanceOverride DelinquentSlotDistanceOverride `koanf:"delinquent_slot_distance_override"`
 	SelfHealthy                    SelfHealthy                    `koanf:"self_healthy"`
 	Recording                      Recording                      `koanf:"recording"`
-	// Alpenglow holds the vote-evidence settings used once the cluster runs Alpenglow consensus.
+	// Alpenglow holds the vote-evidence settings.
 	Alpenglow Alpenglow `koanf:"alpenglow"`
 	// Isolation controls when an active node that has lost the network demotes itself.
 	Isolation Isolation `koanf:"isolation"`

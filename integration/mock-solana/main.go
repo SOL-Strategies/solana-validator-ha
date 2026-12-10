@@ -28,13 +28,8 @@ const (
 	healthyVoteLag = uint64(2)
 	// delinquentSlotDistance matches Agave's getVoteAccounts default.
 	delinquentSlotDistance = uint64(128)
-	// towerFinalizedLag and alpenglowFinalizedLag are how far the finalized slot trails processed.
-	towerFinalizedLag     = uint64(32)
-	alpenglowFinalizedLag = uint64(2)
-
-	phaseTower     = "tower"
-	phaseMigrating = "migrating"
-	phaseAlpenglow = "alpenglow"
+	// finalizedLag is how far the finalized slot trails processed under Alpenglow.
+	finalizedLag = uint64(2)
 )
 
 // validatorMeta holds the fixed metadata for each known validator in the test network.
@@ -57,11 +52,6 @@ type MockSolanaServer struct {
 	callingValidator string          // populated from ?validator= query param per request
 	startedAt        time.Time       // origin of the slot clock
 
-	// Consensus state. The phase survives reset, like a real cluster's does. The activation and
-	// genesis slots are kept once set, so re-entering a phase reuses them.
-	phase              string
-	featureActivatedAt uint64 // 0 until the phase first leaves tower
-	genesisSlot        uint64 // 0 until the phase first becomes alpenglow
 	// stalledAt is the processed slot at which finalization stopped; 0 while finalizing.
 	stalledAt uint64
 	// voteLag is extra lag added to a validator's lastVote while it holds the active identity.
@@ -71,8 +61,6 @@ type MockSolanaServer struct {
 	// blsKeyRemoved clears the active vote account's BLS pubkey: the account stays staked and
 	// listed, but Agave leaves it out of the voter set.
 	blsKeyRemoved bool
-	// localGenesis overrides the genesis slot a validator's local RPC reports; 0 means none.
-	localGenesis map[string]uint64
 	// clusterRPCDown makes cluster RPC calls from a validator fail, as if it lost the network.
 	// Callers are told apart by their docker IP, since cluster RPC URLs carry no ?validator=.
 	clusterRPCDown map[string]bool
@@ -86,9 +74,7 @@ func NewMockSolanaServer() *MockSolanaServer {
 		disconnected:       make(map[string]bool),
 		unhealthy:          make(map[string]bool),
 		startedAt:          time.Now(),
-		phase:              phaseTower,
 		voteLag:            make(map[string]uint64),
-		localGenesis:       make(map[string]uint64),
 		clusterRPCDown:     make(map[string]bool),
 		localSlotStalledAt: make(map[string]uint64),
 	}
@@ -148,15 +134,13 @@ type BalanceResult struct {
 
 // ControlAction is the unified control request accepted by the /action endpoint.
 // Actions: set_active, set_passive, disconnect, reconnect, set_unhealthy, set_healthy, reset,
-// set_phase, set_vote_lag, stall_finalization, resume_finalization, set_local_genesis,
+// set_vote_lag, stall_finalization, resume_finalization,
 // exclude_vote_account, include_vote_account, remove_bls_key, restore_bls_key, fail_cluster_rpc,
 // isolate, restore_network.
 type ControlAction struct {
 	Action string `json:"action"`
 	Target string `json:"target"` // validator name; empty for reset/set_active with no target
-	// Phase is used by set_phase: tower, migrating or alpenglow.
-	Phase string `json:"phase,omitempty"`
-	// Value is used by set_vote_lag (slots) and set_local_genesis (slot, 0 for none).
+	// Value is used by set_vote_lag (slots).
 	Value uint64 `json:"value,omitempty"`
 }
 
@@ -199,15 +183,8 @@ func (s *MockSolanaServer) handleRPC(w http.ResponseWriter, r *http.Request) {
 		result = s.getSlot(commitmentParam(req["params"]), localValidator)
 	case "getVoteAccounts":
 		result = s.getVoteAccounts()
-	case "getBalance":
-		result = s.getBalance()
-	case "getAccountInfo":
-		result = s.getFeatureAccountInfo()
 	case "getMultipleAccounts":
 		result = s.getVoteAccountsData(req["params"])
-	case "getAgGenesisCert":
-		// Local validator RPC URLs carry ?validator=<name>; cluster RPC URLs do not.
-		result = s.getAgGenesisCert(r.URL.Query().Get("validator"))
 	default:
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]any{
@@ -318,27 +295,17 @@ func (s *MockSolanaServer) handleAction(w http.ResponseWriter, r *http.Request) 
 		log.Printf("[control] set_healthy: %q", action.Target)
 
 	case "reset":
-		// Reconnect all validators, clear all faults, set initial active. The consensus phase is
-		// kept: the HA clients treat Alpenglow as final, so scenarios must not rely on going back.
+		// Reconnect all validators, clear all faults, set initial active.
 		s.disconnected = make(map[string]bool)
 		s.unhealthy = make(map[string]bool)
 		s.voteLag = make(map[string]uint64)
-		s.localGenesis = make(map[string]uint64)
 		s.voteAccountExcluded = false
 		s.blsKeyRemoved = false
 		s.clusterRPCDown = make(map[string]bool)
 		s.localSlotStalledAt = make(map[string]uint64)
 		s.stalledAt = 0
 		s.activeValidator = action.Target
-		log.Printf("[control] reset: active=%q phase=%q", action.Target, s.phase)
-
-	case "set_phase":
-		if err := s.setPhase(action.Phase); err != nil {
-			s.mu.Unlock()
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-		log.Printf("[control] set_phase: %q feature_activated_at=%d genesis_slot=%d", s.phase, s.featureActivatedAt, s.genesisSlot)
+		log.Printf("[control] reset: active=%q", action.Target)
 
 	case "set_vote_lag":
 		s.voteLag[action.Target] = action.Value
@@ -351,10 +318,6 @@ func (s *MockSolanaServer) handleAction(w http.ResponseWriter, r *http.Request) 
 	case "resume_finalization":
 		s.stalledAt = 0
 		log.Printf("[control] resume_finalization")
-
-	case "set_local_genesis":
-		s.localGenesis[action.Target] = action.Value
-		log.Printf("[control] set_local_genesis: %q slot=%d", action.Target, action.Value)
 
 	case "exclude_vote_account":
 		s.voteAccountExcluded = true
@@ -529,23 +492,11 @@ func (s *MockSolanaServer) voteAccount(pubkey string, stake, lastVote uint64) Vo
 		EpochVoteAccount: true,
 		LastVote:         lastVote,
 		EpochCredits:     [][]uint64{},
-		RootSlot:         lastVote - min(lastVote, towerFinalizedLag),
+		RootSlot:         lastVote - min(lastVote, finalizedLag),
 	}
 }
 
-// getBalance returns a high lamport balance — well above the rent-exempt minimum (890,880).
-// This prevents the delinquency-due-to-low-balance code path from triggering.
-func (s *MockSolanaServer) getBalance() BalanceResult {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	var result BalanceResult
-	result.Context.Slot = s.processedSlot()
-	result.Value = 10_000_000_000
-	return result
-}
-
-// ── Consensus simulation ──────────────────────────────────────────────────────
+// ── Alpenglow simulation ──────────────────────────────────────────────────────
 // Callers hold s.mu.
 
 // processedSlot is the slot clock: it advances one slot per slotDuration.
@@ -582,58 +533,8 @@ func (s *MockSolanaServer) getSlot(commitment, localValidator string) uint64 {
 	if commitment != "finalized" {
 		return processed
 	}
-	finalizedLag := towerFinalizedLag
-	if s.phase == phaseAlpenglow {
-		finalizedLag = alpenglowFinalizedLag
-	}
 	voteSlot := s.voteSlot(processed)
 	return voteSlot - min(voteSlot, finalizedLag)
-}
-
-// setPhase moves the cluster to phase. Setting tower after alpenglow makes the RPC answer as a
-// TowerBFT cluster would, which lets scenarios check that the HA clients never leave alpenglow.
-func (s *MockSolanaServer) setPhase(phase string) error {
-	processed := s.processedSlot()
-	switch phase {
-	case phaseTower:
-	case phaseMigrating:
-		if s.featureActivatedAt == 0 {
-			s.featureActivatedAt = processed
-		}
-	case phaseAlpenglow:
-		if s.featureActivatedAt == 0 {
-			s.featureActivatedAt = processed
-		}
-		if s.genesisSlot == 0 {
-			s.genesisSlot = processed
-		}
-	default:
-		return fmt.Errorf("unknown phase: %q", phase)
-	}
-	s.phase = phase
-	return nil
-}
-
-// getFeatureAccountInfo answers getAccountInfo for the Alpenglow feature gate, the only account
-// the HA client reads: a bincode Feature { activated_at: Some(slot) }, or no account.
-func (s *MockSolanaServer) getFeatureAccountInfo() AccountInfoResult {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	var result AccountInfoResult
-	result.Context.Slot = s.processedSlot()
-	if s.phase == phaseTower {
-		return result
-	}
-	data := make([]byte, 9)
-	data[0] = 1
-	binary.LittleEndian.PutUint64(data[1:], s.featureActivatedAt)
-	result.Value = &AccountInfo{
-		Data:     []string{base64.StdEncoding.EncodeToString(data), "base64"},
-		Lamports: 1_000_000,
-		Owner:    "Feature111111111111111111111111111111111111",
-	}
-	return result
 }
 
 // getVoteAccountsData answers getMultipleAccounts for vote accounts with the start of a
@@ -664,25 +565,6 @@ func (s *MockSolanaServer) getVoteAccountsData(params any) map[string]any {
 		})
 	}
 	return map[string]any{"context": map[string]any{"slot": s.processedSlot()}, "value": values}
-}
-
-// getAgGenesisCert returns the Alpenglow genesis certificate, or nil before Alpenglow. A
-// validator's local RPC reports the cluster's certificate unless set_local_genesis overrode it.
-func (s *MockSolanaServer) getAgGenesisCert(validator string) any {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	var slot uint64
-	if s.phase == phaseAlpenglow {
-		slot = s.genesisSlot
-	}
-	if override, ok := s.localGenesis[validator]; ok && validator != "" {
-		slot = override
-	}
-	if slot == 0 {
-		return nil
-	}
-	return map[string]any{"block": map[string]any{"slot": slot}}
 }
 
 // ── Backward-compatible legacy endpoints ──────────────────────────────────────

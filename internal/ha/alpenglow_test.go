@@ -6,7 +6,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"sync"
 	"testing"
 	"time"
 
@@ -97,54 +96,6 @@ func waitForRecordingOutcome(t *testing.T, dir string) string {
 	}
 	t.Fatal("no recording was written")
 	return ""
-}
-
-func TestEnsureHAState_LocalAlpenglowGenesis(t *testing.T) {
-	tests := []struct {
-		name             string
-		localGenesisCert any
-		wantStatus       string
-		wantOutcome      string // empty when the outcome is not checked
-	}{
-		{
-			name:             "not migrated aborts the takeover",
-			localGenesisCert: nil,
-			wantStatus:       "idle",
-			wantOutcome:      "aborted_local_not_migrated",
-		},
-		{
-			name:             "migrated takes over",
-			localGenesisCert: map[string]any{"block": map[string]any{"slot": 5000}},
-			wantStatus:       "becoming_active",
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			rpcURL := newJSONRPCStub(t, map[string]any{"getAgGenesisCert": tt.localGenesisCert})
-			cfg := createTestConfig()
-			cfg.Cluster.Consensus.Mode = config.ConsensusModeAlpenglow
-			cfg.Cluster.RPCURLs = []string{rpcURL}
-			cfg.Validator.RPCURL = rpcURL
-			// only record when the outcome is checked, so no write outlives the test
-			var dir string
-			if tt.wantOutcome != "" {
-				dir = enableRecording(cfg, t)
-			}
-			manager := newTakeoverCandidate(t, cfg, "185.0.0.1") // rank 0
-
-			manager.ensureHAState()
-
-			if got := manager.cache.GetState().FailoverStatus; got != tt.wantStatus {
-				t.Errorf("FailoverStatus = %q, want %q", got, tt.wantStatus)
-			}
-			if tt.wantOutcome == "" {
-				return
-			}
-			if got := waitForRecordingOutcome(t, dir); got != tt.wantOutcome {
-				t.Errorf("recording outcome = %q, want %q", got, tt.wantOutcome)
-			}
-		})
-	}
 }
 
 func TestEnsureHAState_PostDelayVeto(t *testing.T) {
@@ -258,76 +209,19 @@ func TestEnsureHAState_PostDelayRefreshRPCError(t *testing.T) {
 	}
 }
 
-func TestEnsureHAState_RechecksLocalGenesisBeforePromotion(t *testing.T) {
-	tests := []struct {
-		name   string
-		selfIP string
-	}{
-		{name: "rank 0, no delay", selfIP: "185.0.0.1"},
-		{name: "rank 1, after the delay", selfIP: "185.0.0.3"},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			// the cluster has no Alpenglow genesis on the first read and has one on every later
-			// read, as if it migrated during the takeover
-			var mu sync.Mutex
-			certReads := 0
-			cluster := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				var req struct {
-					Method string `json:"method"`
-					ID     any    `json:"id"`
-				}
-				json.NewDecoder(r.Body).Decode(&req) //nolint:errcheck
-				var result any
-				switch req.Method {
-				case "getAgGenesisCert":
-					mu.Lock()
-					certReads++
-					if certReads > 1 {
-						result = map[string]any{"block": map[string]any{"slot": 5000}}
-					}
-					mu.Unlock()
-				case "getAccountInfo":
-					result = map[string]any{"context": map[string]any{"slot": 1}, "value": nil}
-				}
-				w.Header().Set("Content-Type", "application/json")
-				json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": result}) //nolint:errcheck
-			}))
-			t.Cleanup(cluster.Close)
-			cfg := createTestConfig()
-			cfg.Cluster.Consensus.Mode = config.ConsensusModeAuto
-			cfg.Cluster.RPCURLs = []string{cluster.URL}
-			cfg.Cluster.RPCTimeoutDuration = time.Second
-			cfg.Validator.RPCURL = newJSONRPCStub(t, map[string]any{"getAgGenesisCert": nil}) // not migrated
-			dir := enableRecording(cfg, t)
-			manager := newTakeoverCandidate(t, cfg, tt.selfIP)
-
-			manager.ensureHAState()
-
-			if got := manager.cache.GetState().FailoverStatus; got != "idle" {
-				t.Errorf("FailoverStatus = %q, want %q", got, "idle")
-			}
-			if got := waitForRecordingOutcome(t, dir); got != "aborted_local_not_migrated" {
-				t.Errorf("recording outcome = %q, want %q", got, "aborted_local_not_migrated")
-			}
-		})
-	}
-}
-
-func TestEnsureHAState_DelinquencyBypassIgnoredOutsideTower(t *testing.T) {
+func TestEnsureHAState_DeprecatedDelinquencyBypassIgnored(t *testing.T) {
 	rpcURL := newJSONRPCStub(t, map[string]any{})
 	cfg := createTestConfig()
-	cfg.Cluster.Consensus.Mode = config.ConsensusModeAlpenglow
 	cfg.Cluster.RPCURLs = []string{rpcURL}
 	cfg.Validator.RPCURL = rpcURL
 	cfg.Failover.DelinquencyBypass = true
 	manager := newTakeoverCandidate(t, cfg, "185.0.0.1")
-	manager.gossipState.LeaderlessSamplesCount = 1 // below the threshold; only the bypass could act
+	manager.gossipState.LeaderlessSamplesCount = 1 // below the threshold; only the removed bypass could act
 	manager.gossipState.SetActivePeerDelinquentForTest(true)
 
 	manager.ensureHAState()
 
 	if got := manager.cache.GetState().FailoverStatus; got != "idle" {
-		t.Errorf("FailoverStatus = %q, want idle: delinquency_bypass must not act outside the TowerBFT phase", got)
+		t.Errorf("FailoverStatus = %q, want idle: deprecated delinquency_bypass must not act", got)
 	}
 }

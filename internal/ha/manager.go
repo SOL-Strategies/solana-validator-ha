@@ -11,7 +11,6 @@ import (
 	"github.com/charmbracelet/log"
 	"github.com/sol-strategies/solana-validator-ha/internal/cache"
 	"github.com/sol-strategies/solana-validator-ha/internal/config"
-	"github.com/sol-strategies/solana-validator-ha/internal/consensus"
 	"github.com/sol-strategies/solana-validator-ha/internal/constants"
 	"github.com/sol-strategies/solana-validator-ha/internal/gossip"
 	"github.com/sol-strategies/solana-validator-ha/internal/local"
@@ -57,12 +56,9 @@ type Manager struct {
 	// repeatOutcomeWriteFailed belongs to the write attempt that enabled suppression.
 	// The writer sets it on failure; only the HA goroutine changes which attempt we track.
 	repeatOutcomeWriteFailed *atomic.Bool
-	// detector tracks the cluster's consensus phase (TowerBFT or Alpenglow).
-	detector *consensus.Detector
 	// lastLeaderlessReason is from the previous sample, so a recording gets one vote-lag event
 	// per streak rather than one per sample.
 	lastLeaderlessReason string
-	warnedBypassIgnored  bool
 	// isolation detects that this node, while active, has lost the network.
 	isolation *isolationMonitor
 	// clusterRPCOutage reports when every cluster RPC endpoint keeps failing.
@@ -96,7 +92,6 @@ var vetoOutcomes = map[string]string{
 // condition reaches them again on every poll.
 var repeatableOutcomes = map[string]bool{
 	"aborted_delay_error":                        true,
-	"aborted_local_not_migrated":                 true,
 	"aborted_not_healthy":                        true,
 	"aborted_not_healthy_long_enough":            true,
 	"aborted_revalidation_failed":                true,
@@ -231,8 +226,7 @@ func (m *Manager) initialize() error {
 		"health_check_port", m.cfg.Prometheus.HealthCheckPort,
 	)
 
-	// the gossip state and the consensus detector both run on the HA monitor goroutine, so they
-	// can share one cluster RPC client and its URL rotation
+	// create cluster RPC client
 	clusterRPC := rpc.NewClient(m.logPrefix, m.cfg.Cluster.RPCURLs...).
 		WithURLLabels(labels).
 		WithTimeout(m.cfg.Cluster.RPCTimeoutDuration).
@@ -241,29 +235,17 @@ func (m *Manager) initialize() error {
 	// create gossip state
 	m.logger.Debug("creating gossip state")
 	m.gossipState = gossip.NewState(gossip.Options{
-		ClusterRPC:                     clusterRPC,
-		ActivePubkey:                   m.cfg.Validator.Identities.ActivePubkey(),
-		ConfigPeers:                    m.cfg.Failover.Peers,
-		DelinquentSlotDistanceOverride: m.cfg.Failover.DelinquentSlotDistanceOverride,
-		SelfIP:                         m.peerSelf.IP,
-		LogPrefix:                      m.logPrefix,
-		Alpenglow:                      m.cfg.Failover.Alpenglow,
+		ClusterRPC:   clusterRPC,
+		ActivePubkey: m.cfg.Validator.Identities.ActivePubkey(),
+		ConfigPeers:  m.cfg.Failover.Peers,
+		SelfIP:       m.peerSelf.IP,
+		LogPrefix:    m.logPrefix,
+		Alpenglow:    m.cfg.Failover.Alpenglow,
 	})
 
-	// the consensus detector and the isolation monitor get their own local RPC client, shared on
-	// the HA monitor goroutine, because the local state's client is used by the health tracker
-	// goroutine
+	// the isolation monitor gets its own local RPC client on the HA monitor goroutine,
+	// because the local state's client is used by the health tracker goroutine
 	localRPC := rpc.NewClient(m.logPrefix, m.cfg.Validator.RPCURL).WithURLLabels(labels)
-
-	// create consensus detector
-	m.logger.Debug("creating consensus detector", "mode", m.cfg.Cluster.Consensus.Mode)
-	m.detector = consensus.NewDetector(consensus.Options{
-		Mode:              m.cfg.Cluster.Consensus.Mode,
-		DetectionInterval: m.cfg.Cluster.Consensus.DetectionIntervalDuration,
-		ClusterRPC:        clusterRPC,
-		LocalRPC:          localRPC,
-		LogPrefix:         m.logPrefix,
-	})
 
 	m.isolation = newIsolationMonitor(localRPC, m.cfg.Failover.LeaderlessSamplesThreshold, m.cfg.Failover.Isolation.LocalSlotStallDuration)
 	m.clusterRPCOutage = newClusterRPCOutageMonitor(m.cfg.Failover.LeaderlessSamplesThreshold)
@@ -369,8 +351,7 @@ func (m *Manager) haMonitorLoop() error {
 		m.logger.Info("monitoring HA state", "poll_interval", m.cfg.Failover.PollIntervalDuration)
 	}
 
-	// initial consensus phase and gossip state population
-	m.refreshConsensus()
+	// initial gossip state population
 	m.gossipState.Refresh()
 
 	// start the monitor loop with ticker aligned to interval boundaries
@@ -480,7 +461,7 @@ func (m *Manager) buildGossipSample() recording.GossipSample {
 	}
 
 	localSnapshot := m.cache.GetState()
-	view := m.detector.View()
+	signals := m.gossipState.AlpenglowSignals()
 	sample := recording.GossipSample{
 		SampledAt:              m.gossipState.PeerStatesRefreshedAt,
 		Peers:                  peers,
@@ -492,19 +473,13 @@ func (m *Manager) buildGossipSample() recording.GossipSample {
 		LocalHealthy:           localSnapshot.Status == constants.StatusHealthy,
 		SelfInGossip:           m.isSelfInGossip(),
 		GossipPubkey:           m.selfGossipPubkey(),
-		ConsensusPhase:         view.Phase.String(),
-		AlpenglowGenesisSlot:   view.GenesisSlot,
 		LeaderlessReason:       m.gossipState.LeaderlessReason(),
 		Veto:                   m.gossipState.VetoReason(),
+		FinalizedSlot:          signals.FinalizedSlot,
+		ClusterLive:            &signals.ClusterLive,
 	}
-	if signals, ok := m.gossipState.AlpenglowSignals(); ok {
-		localGenesisMatch, _ := m.detector.LocalEligibility()
-		sample.LocalGenesisMatch = &localGenesisMatch
-		sample.FinalizedSlot = signals.FinalizedSlot
-		sample.ClusterLive = &signals.ClusterLive
-		if signals.NetworkStakeRatioKnown {
-			sample.NetworkStakeRatio = &signals.NetworkStakeRatio
-		}
+	if signals.NetworkStakeRatioKnown {
+		sample.NetworkStakeRatio = &signals.NetworkStakeRatio
 	}
 	return sample
 }
@@ -523,16 +498,9 @@ func (m *Manager) newRecorder(detectedAt time.Time) *recording.Recorder {
 		PollIntervalDuration:               m.cfg.Failover.PollIntervalDuration.String(),
 		LeaderlessSamplesThreshold:         m.cfg.Failover.LeaderlessSamplesThreshold,
 		LeaderlessConfirmationPollDuration: m.cfg.Failover.LeaderlessConfirmationPollDuration.String(),
-		DelinquencyBypass:                  m.cfg.Failover.DelinquencyBypass,
-		ConsensusMode:                      string(m.cfg.Cluster.Consensus.Mode),
 		VoteLagSlotsThreshold:              m.cfg.Failover.Alpenglow.VoteLagSlotsThreshold,
-		WarmupSlots:                        m.cfg.Failover.Alpenglow.WarmupSlots,
 		FinalizationStallDuration:          m.cfg.Failover.Alpenglow.FinalizationStallDuration.String(),
 		NetworkCurrentStakeRatioMin:        m.cfg.Failover.Alpenglow.NetworkCurrentStakeRatioMin,
-	}
-	if m.cfg.Failover.DelinquentSlotDistanceOverride.Enabled {
-		v := m.cfg.Failover.DelinquentSlotDistanceOverride.Value
-		cfg.DelinquentSlotDistanceOverride = &v
 	}
 
 	return recording.New(node, cfg, detectedAt, m.ring.Snapshot())
@@ -678,8 +646,7 @@ func (m *Manager) observeRecording(sample recording.GossipSample, undeclaredActi
 func (m *Manager) ensureHAState() {
 	m.logger.Debug("ensuring HA")
 
-	// refresh consensus phase, then gossip state judged by that phase's rules
-	m.refreshConsensus()
+	// refresh gossip state
 	m.gossipState.Refresh()
 	m.observeClusterRPCOutage()
 
@@ -712,36 +679,14 @@ func (m *Manager) ensureHAState() {
 	// if there is an active peer found in the last failover.leaderless_samples_threshold - we are good
 	// having a lookback grace period is important to allow for RPC glitches and other issues
 	if !m.gossipState.LeaderlessSamplesExceedsThreshold(m.cfg.Failover.LeaderlessSamplesThreshold) {
-		// delinquency fast-path (opt-in): if failover.delinquency_bypass is enabled and the network
-		// has authoritatively declared the active peer delinquent via getVoteAccounts — cluster-wide
-		// consensus that the peer has not voted for at least delinquent_slot_distance slots, and not
-		// due to a low balance — skip the leaderless sample threshold and trigger failover immediately.
-		// ⚠️ Risk: a validator on a minority fork can appear delinquent but later recover. If it does,
-		// this bypass may trigger an unnecessary failover. Only enable if your validator can enter a
-		// "ghost" state (alive in gossip, not voting) that it cannot recover from on its own.
-		if m.cfg.Failover.DelinquencyBypass && m.gossipState.ActivePeerIsDelinquent() && m.delinquencyBypassAllowed() {
-			m.logger.Error("active peer declared delinquent by network - bypassing leaderless sample threshold and triggering failover (delinquency_bypass enabled)")
-			if m.activeRecorder != nil {
-				detail := fmt.Sprintf("leaderless_count=%d threshold=%d",
-					m.gossipState.LeaderlessSamplesCount, m.cfg.Failover.LeaderlessSamplesThreshold)
-				if d := m.gossipState.GetDelinquencyDetail(); d != nil {
-					detail += fmt.Sprintf(" last_vote_slot=%d current_slot=%d slot_distance=%d allowed=%d",
-						d.LastVoteSlot, d.CurrentSlot, d.SlotDistance, d.AllowedDistance)
-				}
-				m.activeRecorder.AddEvent("delinquency_bypass_triggered", detail)
-				m.checkpointRecording()
-			}
-		} else {
-			m.logger.Debug("active peer found - no failover required")
-			return
-		}
-	} else {
-		m.logger.Error(fmt.Sprintf("no active peer found in the last %d samples - failover required", m.gossipState.LeaderlessSamplesCount))
-		if m.activeRecorder != nil {
-			m.activeRecorder.AddEvent("threshold_reached", fmt.Sprintf("leaderless_count=%d threshold=%d",
-				m.gossipState.LeaderlessSamplesCount, m.cfg.Failover.LeaderlessSamplesThreshold))
-			m.checkpointRecording()
-		}
+		m.logger.Debug("active peer found - no failover required")
+		return
+	}
+	m.logger.Error(fmt.Sprintf("no active peer found in the last %d samples - failover required", m.gossipState.LeaderlessSamplesCount))
+	if m.activeRecorder != nil {
+		m.activeRecorder.AddEvent("threshold_reached", fmt.Sprintf("leaderless_count=%d threshold=%d",
+			m.gossipState.LeaderlessSamplesCount, m.cfg.Failover.LeaderlessSamplesThreshold))
+		m.checkpointRecording()
 	}
 
 	// fromNode is the peer that was active before this failover; used in the recording filename.
@@ -832,12 +777,6 @@ func (m *Manager) ensureHAState() {
 		return
 	}
 
-	// under Alpenglow we must be on the same Alpenglow genesis as the cluster, otherwise our
-	// votes cannot count; getHealth alone does not show this
-	if !m.isLocalEligible(fromNode, "pre_delay") {
-		return
-	}
-
 	// remember whether the leaderless streak rested on voting evidence alone: the post-delay
 	// refresh resets the streak if the active is then vetoed rather than judged not voting
 	voteOnlyStreak := m.gossipState.LeaderlessStreakIsVoteOnly()
@@ -867,9 +806,6 @@ func (m *Manager) ensureHAState() {
 	// rank-0 nodes skip this re-validation because zero time elapsed during their "delay", so no peer could have
 	// taken over in the interim - avoiding an unnecessary RPC round trip on the hot path.
 	if delayApplied {
-		// re-read the consensus phase first, so a cluster that entered Alpenglow during the delay
-		// is judged by the Alpenglow rules
-		m.refreshConsensusNow()
 		m.gossipState.Refresh()
 		if m.activeRecorder != nil {
 			m.activeRecorder.AddSample(m.buildGossipSample())
@@ -938,15 +874,6 @@ func (m *Manager) ensureHAState() {
 		return
 	}
 
-	// the cluster may have entered Alpenglow since the phase was last read - during the delay, or
-	// within the detection interval for rank 0 - so check our genesis again before promoting
-	if !delayApplied {
-		m.refreshConsensusNow()
-	}
-	if !m.isLocalEligible(fromNode, "pre_promotion") {
-		return
-	}
-
 	// now we know we are healthy, passive, and none of our peers have assumed active role
 	// we can take over as active - this should be idempotent in setting the active role
 	if m.activeRecorder != nil {
@@ -964,49 +891,6 @@ func (m *Manager) ensureHAState() {
 			m.activeRecorder.AddEvent("ensure_active_failed", fmt.Sprintf("duration=%s error=%s", duration, activationErr))
 			m.finishRecordingOutcome(recording.Outcome{Result: "activation_failed", FromNode: fromNode, ToNode: "unknown", Error: activationErr.Error()})
 		}
-	}
-}
-
-// isLocalEligible reports whether the local validator may be promoted in the current consensus
-// phase. When it may not, the veto is logged, counted and recorded, and the recording finished.
-// stage names the point of the takeover the check ran at.
-func (m *Manager) isLocalEligible(fromNode, stage string) bool {
-	eligible, reason := m.detector.LocalEligibility()
-	if eligible {
-		return true
-	}
-	m.logger.Error("we have not migrated to the cluster's Alpenglow genesis - unable to become active in failover",
-		"reason", reason,
-		"cluster_genesis_slot", m.detector.View().GenesisSlot,
-		"stage", stage,
-	)
-	m.metrics.IncFailoverVeto(reason)
-	if m.activeRecorder != nil {
-		m.activeRecorder.AddEvent("veto_local_genesis", fmt.Sprintf("reason=%s stage=%s", reason, stage))
-	}
-	m.finishRecording("aborted_local_not_migrated", fromNode, "unknown")
-	return false
-}
-
-// refreshConsensus updates the consensus phase and hands it to the gossip state, so the next
-// gossip Refresh judges voting evidence by the rules of that phase.
-func (m *Manager) refreshConsensus() {
-	m.applyConsensusRefresh(m.detector.Refresh)
-}
-
-// refreshConsensusNow is refreshConsensus without waiting for the detection interval.
-func (m *Manager) refreshConsensusNow() {
-	m.applyConsensusRefresh(m.detector.RefreshNow)
-}
-
-func (m *Manager) applyConsensusRefresh(refresh func(context.Context)) {
-	previous := m.detector.Phase()
-	refresh(m.ctx)
-	view := m.detector.View()
-	m.gossipState.SetConsensusView(view)
-	if view.Phase != previous && m.activeRecorder != nil {
-		m.activeRecorder.AddEvent("consensus_phase_changed", fmt.Sprintf("from=%s to=%s genesis_slot=%d", previous, view.Phase, view.GenesisSlot))
-		m.checkpointRecording()
 	}
 }
 
@@ -1029,20 +913,6 @@ func (m *Manager) observeAlpenglowEvidence(sample recording.GossipSample) {
 		m.checkpointRecording()
 	}
 	m.lastLeaderlessReason = sample.LeaderlessReason
-}
-
-// delinquencyBypassAllowed reports whether failover.delinquency_bypass may skip the leaderless
-// threshold. It only applies under TowerBFT: in the other phases the sample-by-sample vote
-// evidence is either not trusted or already covers delinquency.
-func (m *Manager) delinquencyBypassAllowed() bool {
-	if m.detector.Phase() == consensus.PhaseTower {
-		return true
-	}
-	if !m.warnedBypassIgnored {
-		m.logger.Warn("failover.delinquency_bypass is ignored outside the TowerBFT phase", "phase", m.detector.Phase())
-		m.warnedBypassIgnored = true
-	}
-	return false
 }
 
 // observeClusterRPCOutage logs when every cluster RPC endpoint starts and stops failing. It only
@@ -1401,33 +1271,27 @@ func (m *Manager) refreshMetrics() {
 	selfInGossip := m.isSelfInGossip()
 
 	// Update cache with current state
-	view := m.detector.View()
+	signals := m.gossipState.AlpenglowSignals()
 	state := cache.State{
-		ValidatorName:        m.cfg.Validator.Name,
-		PublicIP:             m.peerSelf.IP,
-		Role:                 role,
-		RuntimePubkey:        runtimePubkey,
-		Status:               status,
-		PeerCount:            peerCount,
-		SelfInGossip:         selfInGossip,
-		FailoverStatus:       constants.StatusIdle,
-		ClusterRPCFailures:   m.clusterRPCOutage.consecutiveFailures,
-		ClusterRPCOutage:     m.clusterRPCOutage.active,
-		ConsensusPhase:       view.Phase.String(),
-		AlpenglowGenesisSlot: view.GenesisSlot,
-	}
-	if lag, ok := m.gossipState.ActiveVoteLag(); ok {
-		state.ActiveVoteLagSlots = &lag
-	}
-	if signals, ok := m.gossipState.AlpenglowSignals(); ok {
-		localGenesisMatch, _ := m.detector.LocalEligibility()
-		state.Alpenglow = &cache.AlpenglowState{
-			LocalGenesisMatch:      localGenesisMatch,
+		ValidatorName:      m.cfg.Validator.Name,
+		PublicIP:           m.peerSelf.IP,
+		Role:               role,
+		RuntimePubkey:      runtimePubkey,
+		Status:             status,
+		PeerCount:          peerCount,
+		SelfInGossip:       selfInGossip,
+		FailoverStatus:     constants.StatusIdle,
+		ClusterRPCFailures: m.clusterRPCOutage.consecutiveFailures,
+		ClusterRPCOutage:   m.clusterRPCOutage.active,
+		Alpenglow: &cache.AlpenglowState{
 			FinalizedSlot:          signals.FinalizedSlot,
 			ClusterLive:            signals.ClusterLive,
 			NetworkStakeRatio:      signals.NetworkStakeRatio,
 			NetworkStakeRatioKnown: signals.NetworkStakeRatioKnown,
-		}
+		},
+	}
+	if lag, ok := m.gossipState.ActiveVoteLag(); ok {
+		state.ActiveVoteLagSlots = &lag
 	}
 
 	m.cache.UpdateState(state)

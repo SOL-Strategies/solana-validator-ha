@@ -12,7 +12,7 @@ import (
 )
 
 func TestEnsureHAState_PostDelayRefreshRPCFailureAndRecovery(t *testing.T) {
-	cfg := createTestConfig()  // TowerBFT: the revalidation guard applies in every phase.
+	cfg := createTestConfig()
 	const selfIP = "185.0.0.3" // rank 1 against the peer at 185.0.0.2
 	passivePubkey := cfg.Validator.Identities.PassivePubkey()
 	var clusterCalls atomic.Int32
@@ -42,6 +42,8 @@ func TestEnsureHAState_PostDelayRefreshRPCFailureAndRecovery(t *testing.T) {
 				map[string]any{"pubkey": passivePubkey, "gossip": selfIP + ":8001"},
 				map[string]any{"pubkey": "Vote111111111111111111111111111111111111111", "gossip": "185.0.0.2:8001"},
 			}
+		case "getSlot":
+			result = uint64(1000)
 		default:
 			t.Errorf("unexpected RPC method: %s", req.Method)
 			http.Error(w, "unexpected method", http.StatusBadRequest)

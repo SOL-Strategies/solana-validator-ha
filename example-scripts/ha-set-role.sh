@@ -82,7 +82,7 @@ Flags:
     --identity-keyfile         <file>   (required) identity keyfile
     --role                     <role>   (required) role to transition to (one of: active, passive)
     --rpc-url                  <url>    (required) local validator rpc url
-    --tower-file               <file>   (required) tower file
+    --tower-file               <file>   (optional, legacy) tower file to remove on role switch
     --firedancer-config        <file>   (optional) firedancer config file (default: /home/solana/config.toml)
     --ledger-dir               <dir>    (optional) ledger directory (default: /mnt/ledger)
     --user                     <user>   (optional) user to run set identity commands as (default: solana)
@@ -97,7 +97,7 @@ parse_args() {
   [ $# -eq 0 ] && print_usage 1
 
   # required fields - validated non-empty after parsing
-  local required_fields=("client" "identity-keyfile" "role" "rpc-url" "tower-file")
+  local required_fields=("client" "identity-keyfile" "role" "rpc-url")
 
   # parse args
   while [ $# -gt 0 ]; do
@@ -248,7 +248,7 @@ run_as_user() {
 
 remove_tower_file() {
   local tower_file="${CONFIG["tower-file"]}"
-  if [ -f "${tower_file}" ]; then
+  if [ -n "${tower_file}" ] && [ -f "${tower_file}" ]; then
     logger info "removing" file "${tower_file}"
     rm -f "${tower_file}"
     logger info "removed" file "${tower_file}"
