@@ -1,6 +1,6 @@
 module github.com/sol-strategies/solana-validator-ha
 
-go 1.26.0
+go 1.27.5
 
 require (
 	github.com/charmbracelet/lipgloss v0.9.1

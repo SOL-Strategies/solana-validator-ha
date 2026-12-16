@@ -1,4 +1,4 @@
-FROM golang:1.26.0-alpine AS development
+FROM golang:1.27.5-alpine AS development
 
 # Install build dependencies and air for hot reload
 RUN apk add --no-cache git ca-certificates tzdata bash make
