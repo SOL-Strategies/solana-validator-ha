@@ -1,6 +1,6 @@
 module mock-server
 
-go 1.26.0
+go 1.27.5
 
 require github.com/knadh/koanf v1.5.0
 
