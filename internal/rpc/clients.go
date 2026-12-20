@@ -30,11 +30,14 @@ const defaultURLCooldown = 60 * time.Second
 
 // Client represents an RPC client that can handle multiple URLs
 type Client struct {
-	// urls is a slice of URLs for load balancing
+	strictCooldown bool
+	providers      map[string]Provider
+	now            func() time.Time
+	// urls contains endpoint identifiers: URLs in legacy mode, names in provider mode.
 	urls []string
 	// urlLabels substitutes safe source URIs in diagnostics for secret endpoints.
 	urlLabels map[string]string
-	// clients is a map of RPC clients, keyed by the rpc URL
+	// clients is keyed by endpoint identifier.
 	clients map[string]*rpc.Client
 	// lastSuccessfulURL tracks the last URL that succeeded to avoid it for throttling protection
 	lastSuccessfulURL string
@@ -52,6 +55,7 @@ func NewClient(logPrefix string, urls ...string) *Client {
 		clients[url] = rpc.New(url)
 	}
 	return &Client{
+		now:               time.Now,
 		logger:            logging.New(logPrefix, "rpc_client"),
 		urls:              urls,
 		clients:           clients,
@@ -72,6 +76,9 @@ func (c *Client) WithURLLabels(labels map[string]string) *Client {
 func (c *Client) urlLabel(endpoint string) string {
 	if label, ok := c.urlLabels[endpoint]; ok {
 		return label
+	}
+	if provider, ok := c.providers[endpoint]; ok {
+		return provider.URL
 	}
 	return endpoint
 }
@@ -123,17 +130,36 @@ type rpcOperation[T any] struct {
 	execute func(*rpc.Client, context.Context) (T, error)
 }
 
-// getURLsToTry returns URLs ordered for optimal reliability:
+// getURLsToTry returns endpoint identifiers. Strict cluster clients exclude cooling
+// endpoints; providers retain priority order. Other clients use the legacy order:
 //
 //  1. Active URLs (not lastSuccessfulURL, not in cooldown) — tried first to spread load
 //  2. lastSuccessfulURL (if not in cooldown) — known-good, used as fallback
 //  3. Cooling-down URLs (403/429/503, timeouts, connection errors) — tried last, after all healthy options are exhausted
 func (c *Client) getURLsToTry() []string {
+	if c.strictCooldown {
+		active := make([]string, 0, len(c.urls))
+		last := ""
+		for _, key := range c.urls {
+			if c.urlCooldowns[key].After(c.now()) {
+				continue
+			}
+			if c.providers == nil && key == c.lastSuccessfulURL {
+				last = key
+			} else {
+				active = append(active, key)
+			}
+		}
+		if last != "" {
+			active = append(active, last)
+		}
+		return active
+	}
 	if len(c.urls) <= 1 {
 		return c.urls
 	}
 
-	now := time.Now()
+	now := c.now()
 	activeURLs := make([]string, 0, len(c.urls))
 	coolingURLs := make([]string, 0)
 	lastSuccessfulInCooldown := false
@@ -163,12 +189,35 @@ func (c *Client) getURLsToTry() []string {
 }
 
 // coolDown deprioritises url for the client's cooldown and warns once per cooldown window.
-func (c *Client) coolDown(url, method, msg string) {
-	now := time.Now()
+func (c *Client) coolDown(url, method, msg string, err error) {
+	var fields []any
+	var httpErr *jsonrpc.HTTPError
+	var rpcErr *jsonrpc.RPCError
+	switch {
+	case errors.As(err, &httpErr):
+		fields = append(fields, "http_status", httpErr.Code)
+	case errors.As(err, &rpcErr):
+		fields = append(fields, "rpc_code", rpcErr.Code)
+	}
+	c.coolDownFor(url, method, msg, c.fallbackCooldown(url), "fallback", fields...)
+}
+
+func (c *Client) coolDownFor(url, method, msg string, duration time.Duration, source string, details ...any) {
+	now := c.now()
 	alreadyCooling := c.urlCooldowns[url].After(now)
-	c.urlCooldowns[url] = now.Add(c.urlCooldown)
+	expiresAt := now.Add(duration)
+	c.urlCooldowns[url] = expiresAt
 	if !alreadyCooling {
-		c.logger.Warn(msg, "method", method, "url", c.urlLabel(url), "cooldown", c.urlCooldown)
+		fields := []any{
+			"method", method, "url", c.urlLabel(url),
+			"cooldown", duration, "cooldown_source", source,
+			"cooldown_expires_at", expiresAt.UTC().Format(time.RFC3339Nano),
+			"retry_in", duration.String(),
+		}
+		if c.providers != nil {
+			fields = append(fields, "provider", url)
+		}
+		c.logger.Warn(msg, append(fields, details...)...)
 	}
 }
 
@@ -178,8 +227,23 @@ func executeWithRetry[T any](c *Client, ctx context.Context, op rpcOperation[T])
 	callErrors := []error{}
 	diagnosticErrors := []error{}
 
-	// try each URL in order, with lastSuccessfulURL at the end for throttling protection
-	for _, url := range c.getURLsToTry() {
+	// No eligible endpoints is an RPC failure, never an empty successful result.
+	urls := c.getURLsToTry()
+	if len(urls) == 0 && len(c.urls) > 0 {
+		var earliest time.Time
+		for _, key := range c.urls {
+			until := c.urlCooldowns[key]
+			if earliest.IsZero() || until.Before(earliest) {
+				earliest = until
+			}
+		}
+		var zero T
+		if err := ctx.Err(); err != nil {
+			return zero, err
+		}
+		return zero, &EndpointsCoolingError{RetryAt: earliest}
+	}
+	for _, url := range urls {
 		client, exists := c.clients[url]
 		if !exists {
 			continue
@@ -197,11 +261,15 @@ func executeWithRetry[T any](c *Client, ctx context.Context, op rpcOperation[T])
 		if err != nil {
 			// A caller-side cancellation or deadline says nothing about the endpoint.
 			if ctx.Err() == nil {
+				var response *providerHTTPError
 				switch {
+				case errors.As(err, &response):
+					duration, source := c.responseCooldown(url, response)
+					c.coolDownFor(url, op.name, "RPC provider returned non-200 response, cooling down", duration, source, "http_status", response.status)
 				case isPermanentHTTPError(err):
-					c.coolDown(url, op.name, "RPC endpoint rate-limited or access forbidden, cooling down")
+					c.coolDown(url, op.name, "RPC endpoint rate-limited or access forbidden, cooling down", err)
 				case isTransportError(err):
-					c.coolDown(url, op.name, "RPC endpoint unreachable or timed out, cooling down")
+					c.coolDown(url, op.name, "RPC endpoint unreachable or timed out, cooling down", err)
 				}
 			}
 			safeErr := c.diagnosticError(url, err)

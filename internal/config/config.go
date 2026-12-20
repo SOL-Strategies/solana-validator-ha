@@ -124,6 +124,23 @@ func (c *Config) LoadFromFile(filePath string) error {
 		return fmt.Errorf("error loading config file: %w", err)
 	}
 
+	// Track key presence even for null or empty endpoint declarations.
+	c.Cluster.rpcURLsPresent = k.Exists("cluster.rpc_urls")
+	c.Cluster.rpcProvidersPresent = k.Exists("cluster.rpc_providers")
+	// Priorities must be YAML integers; weak decoding would truncate fractions.
+	if providers, ok := k.Get("cluster.rpc_providers").(map[string]interface{}); ok {
+		for name, value := range providers {
+			if provider, ok := value.(map[string]interface{}); ok {
+				if priority, present := provider["priority"]; present {
+					switch priority.(type) {
+					case int, int64, uint64:
+					default:
+						return fmt.Errorf("cluster.rpc_providers[%s].priority must be an integer", name)
+					}
+				}
+			}
+		}
+	}
 	// Unmarshal into this config struct
 	if err := k.Unmarshal("", c); err != nil {
 		return fmt.Errorf("error unmarshaling config: %w", err)
@@ -207,7 +224,7 @@ func (c *Config) validate() error {
 	if err != nil {
 		return fmt.Errorf("failed to parse validator.rpc_url host: %w", err)
 	}
-	for _, clusterRPCURL := range c.Cluster.RPCURLs {
+	for _, clusterRPCURL := range c.Cluster.ResolvedRPCURLs() {
 		clusterRPCHost, err := urlHost(clusterRPCURL)
 		if err != nil {
 			continue // Already validated in Cluster.Validate()
@@ -217,7 +234,11 @@ func (c *Config) validate() error {
 			if source, ok := c.Cluster.rpcURLLabels[clusterRPCURL]; ok {
 				label = source
 			}
-			c.logger.Warnf("cluster.rpc_urls contains the local validator RPC URL (%s) - ensure HA peers are configured as mutual --entrypoint flags for direct gossip, otherwise peer state may be stale", label)
+			setting := "cluster.rpc_urls contains"
+			if c.Cluster.RPCProviders != nil {
+				setting = "cluster.rpc_providers contains"
+			}
+			c.logger.Warnf("%s the local validator RPC URL (%s) - ensure HA peers are configured as mutual --entrypoint flags for direct gossip, otherwise peer state may be stale", setting, label)
 			break
 		}
 	}
