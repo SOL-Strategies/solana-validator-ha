@@ -207,8 +207,9 @@ func (m *Manager) initialize() error {
 		}
 		return endpoint
 	}
-	clusterRPCLabels := make([]string, len(m.cfg.Cluster.RPCURLs))
-	for i, endpoint := range m.cfg.Cluster.RPCURLs {
+	clusterRPCURLs := m.cfg.Cluster.ResolvedRPCURLs()
+	clusterRPCLabels := make([]string, len(clusterRPCURLs))
+	for i, endpoint := range clusterRPCURLs {
 		clusterRPCLabels[i] = displayURL(endpoint)
 	}
 
@@ -230,7 +231,27 @@ func (m *Manager) initialize() error {
 	clusterRPC := rpc.NewClient(m.logPrefix, m.cfg.Cluster.RPCURLs...).
 		WithURLLabels(labels).
 		WithTimeout(m.cfg.Cluster.RPCTimeoutDuration).
-		WithCooldown(m.cfg.Cluster.RPCURLCooldownDuration)
+		WithCooldown(m.cfg.Cluster.RPCURLCooldownDuration).
+		WithStrictCooldown()
+	if m.cfg.Cluster.RPCProviders != nil {
+		providers := make([]rpc.Provider, 0, len(m.cfg.Cluster.RPCProviders))
+		for _, named := range m.cfg.Cluster.OrderedRPCProviders() {
+			provider := rpc.Provider{Name: named.Name, URL: named.URL, Label: labels[named.URL]}
+			if named.CooldownDuration != nil {
+				provider.CooldownDuration = *named.CooldownDuration
+			}
+			if named.RateLimitHTTPResponse != nil {
+				provider.HeaderKey = named.RateLimitHTTPResponse.Header.Key
+				provider.ParseValueAs = named.RateLimitHTTPResponse.Header.ParseValueAs
+			}
+			providers = append(providers, provider)
+		}
+		clusterRPC = rpc.NewProviderClient(m.logPrefix, providers).
+			WithTimeout(m.cfg.Cluster.RPCTimeoutDuration).
+			WithCooldown(m.cfg.Cluster.RPCURLCooldownDuration)
+	}
+
+	clusterRPC.WithEndpointLogging()
 
 	// create gossip state
 	m.logger.Debug("creating gossip state")
@@ -675,6 +696,12 @@ func (m *Manager) ensureHAState() {
 	if m.demoteIfIsolated() {
 		return
 	}
+	// RPC unavailability (including all endpoints cooling) is not evidence that
+	// the active is missing. Never act on a leaderless count from an older poll.
+	if m.gossipState.LastRefreshHadRPCError() {
+		m.logger.Debug("cluster RPC unavailable - skipping gossip-based HA decisions")
+		return
+	}
 
 	// if there is an active peer found in the last failover.leaderless_samples_threshold - we are good
 	// having a lookback grace period is important to allow for RPC glitches and other issues
@@ -720,13 +747,6 @@ func (m *Manager) ensureHAState() {
 	if m.isSelfNotInGossip() {
 		if m.alreadyDemotedWithLocalRPCDown() {
 			m.logger.Debug("already demoted and the local validator is still not answering RPC - not re-running the passive command")
-			return
-		}
-
-		// If RPC failed, we likely have network connectivity issues - become passive
-		if m.gossipState.LastRefreshHadRPCError() {
-			m.logger.Error("we do not appear in gossip due to RPC error (possible network connectivity issue) - ensuring we are passive")
-			m.finishRecording(m.ensurePassive(), fromNode, "unknown")
 			return
 		}
 

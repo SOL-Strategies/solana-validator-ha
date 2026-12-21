@@ -185,8 +185,8 @@ cluster:
   # required: true
   # Solana cluster this validator is running on. Any non-empty name is accepted.
   # For the known clusters (mainnet-beta, devnet, testnet) rpc_urls defaults to the
-  # public RPC URL of that cluster; any other name (e.g. a custom or Alpenglow
-  # cluster) requires rpc_urls to be set explicitly.
+  # public RPC URL of that cluster when neither rpc_urls nor rpc_providers is set.
+  # Other cluster names require one of those settings explicitly.
   name: "mainnet-beta"
 
   # required: only for custom cluster names | default: cluster default RPC URL for
@@ -195,12 +195,28 @@ cluster:
   # for loading URLs containing API keys or other secrets from files.
   # RPC URLs used to query gossip state. Supplying multiple URLs provides resilience
   # against individual RPC drop-outs. URLs that return 403/429/503 are automatically
-  # deprioritised for rpc_url_cooldown_duration before being retried.
+  # skipped for rpc_url_cooldown_duration before being retried.
   # The local validator RPC URL may be included here (logs a warning) and acts as a
   # rate-limit-immune fallback. For sub-second peer detection add it alongside at least
   # one remote URL and configure HA peers as mutual --entrypoint flags in agave.
   # See "Using Local RPC as a Failsafe Fallback" below for details.
   rpc_urls: []
+
+  # Alternative to rpc_urls: remove rpc_urls entirely before enabling this map.
+  # Priorities must be unique integers from 0 through N-1; lower is tried first.
+  # Resolved provider URLs must also be unique, including URLs loaded from files.
+  # rpc_providers:
+  #   solana:
+  #     url: https://api.mainnet.solana.com
+  #     priority: 0
+  #     cooldown_duration: 1m # optional override of rpc_url_cooldown_duration
+  #     rate_limit_http_response: # optional; inspect every non-200 response
+  #       header:
+  #         key: Retry-After
+  #         parse_value_as: retry_after
+  #   triton:
+  #     url: file:///run/secrets/triton-rpc-url
+  #     priority: 1
 
   # required: false | default: 5s
   # Per-call timeout for cluster RPC requests. A hanging call is abandoned after this
@@ -211,7 +227,8 @@ cluster:
   rpc_timeout_duration: 5s
 
   # required: false | default: 60s
-  # How long a URL that returns 403/429/503 is deprioritised before being retried.
+  # Default cooldown for cluster RPC URLs, including transport failures/timeouts.
+  # Providers can override it or supply a delay through a configured response header.
   # The public Solana RPC throttles on a per-minute basis, so 60s aligns with that
   # recovery window. Lower if your RPC provider recovers faster.
   rpc_url_cooldown_duration: 60s
@@ -486,14 +503,49 @@ Without mutual `--entrypoint` flags, the local validator learns about peers thro
 
 #### Automatic URL cooldown
 
-When any URL (local or remote) returns a `403`, `429`, or `503` response, `solana-validator-ha` automatically deprioritises that URL for 60 s and logs a warning:
+For `cluster.rpc_urls`, a `403`, `429`, or `503` error, transport failure, or request timeout starts a cooldown using `cluster.rpc_url_cooldown_duration` (default: 60 seconds). The endpoint is skipped until that cooldown expires, including when it is the only endpoint. A warning includes the HTTP status or JSON-RPC code when available, the UTC cooldown deadline, and the delay until the next eligible retry:
 
 ```
 WARN [rpc_client]: RPC endpoint rate-limited or access forbidden, cooling down
-     method=GetClusterNodes url=https://api.mainnet-beta.solana.com cooldown=1m0s
+     method=GetClusterNodes url=https://api.mainnet-beta.solana.com cooldown=1m0s cooldown_source=fallback cooldown_expires_at=2026-12-21T05:05:35Z retry_in=1m0s http_status=429
 ```
 
-During the cooldown the URL is still retried as a last resort, but healthy URLs are always attempted first.
+`cooldown_expires_at` is an RFC 3339 UTC timestamp (with fractional seconds when needed). `retry_in` is a Go duration string measured when the cooldown starts; the next poll at or after the deadline can retry the endpoint. These fields appear for both URL-array and provider cooldowns.
+
+Eligible array URLs retain the existing rotation that tries the last successful URL after the other URLs. Cooling endpoints are never used as a last resort. Local-validator clients used for health and isolation checks retain their existing behavior.
+
+The cluster client logs its first successful endpoint at INFO. With `rpc_providers`, it then logs only changes to the successful provider, including fallback and recovery to a preferred provider:
+
+```log
+INFO RPC provider selected method=GetClusterNodes rpc_url=https://api.mainnet.solana.com provider=solana
+INFO RPC provider changed method=GetClusterNodes rpc_url=file:///run/secrets/triton-rpc-url provider=triton previous_provider=solana previous_rpc_url=https://api.mainnet.solana.com
+```
+
+Repeated successes and failed attempts do not produce selection messages. File-backed URLs use their safe source URI. Legacy `rpc_urls` logs its first success only, since healthy URLs rotate routinely. Local-validator clients do not emit these messages. The initial message appears on the first successful cluster RPC operation, without an extra startup probe; subsequent changes reflect successful operations across all RPC methods.
+
+#### Provider cooldown headers
+
+Use `cluster.rpc_providers` instead of `cluster.rpc_urls` to select endpoints by priority and read provider-specific cooldown headers. The two keys are mutually exclusive, including empty collections. Providers are tried in priority order on every operation; success does not rotate their order. Priorities must form the sequence `0` through `N-1`, and resolved URLs must be unique. File URIs must use an absolute local path, for example `file:///run/secrets/rpc-url`.
+
+For providers, every **non-200** HTTP response starts a cooldown, including `3xx`, `429`, and `503`. Redirects are inspected without following them. When `rate_limit_http_response` is supplied, its `header.key` and `header.parse_value_as` are required. Header lookup is case-insensitive. Headers on HTTP 200 responses are ignored; JSON-RPC errors on those responses retain the existing classification.
+
+Cooldown precedence is:
+
+1. Successfully parsed response header.
+2. Provider `cooldown_duration`, when configured.
+3. Global `cluster.rpc_url_cooldown_duration` (default: 60 seconds).
+
+A missing configured header logs a warning. An invalid, empty, repeated, negative, or overflowing value logs an error. Both use the fallback precedence above. Without a configured header, fallback cooldown applies without a missing-header warning. Transport failures and request timeouts also use the provider/global fallback; caller cancellation does not penalize an endpoint.
+
+| `parse_value_as` | Example header value | Interpretation |
+| --- | --- | --- |
+| `seconds` | `120` or `1.5` | Relative delay in seconds |
+| `milliseconds` | `1500` or `1.5` | Relative delay in milliseconds |
+| `retry_after` | `120` or `Fri, 31 Dec 1999 23:59:59 GMT` | Standard integer seconds or HTTP date |
+
+`miliseconds` is accepted as an alias for `milliseconds`. Surrounding whitespace is ignored. Numeric parsers accept nonnegative decimal values without signs, exponents, or suffixes. `retry_after` follows the [HTTP Retry-After format](https://www.rfc-editor.org/rfc/rfc9110.html#section-10.2.3); it does not accept ISO/RFC 3339 timestamps. Zero delays and past HTTP dates make the endpoint eligible for the next operation, without repeating it within the current operation.
+
+If all cluster endpoints are cooling, the call returns an RPC-unavailable error with the earliest retry time and sends no requests. This does **not** trigger takeover or gossip-based demotion, including when an earlier leaderless count reached the threshold. The existing isolation safeguard still requires both sustained RPC unavailability and a locally observed slot stall before demoting an active validator. If its local slot keeps advancing, it stays active. Strict cooldowns can delay detection of a genuinely missing active until an endpoint becomes eligible again.
 
 ## Alpenglow
 

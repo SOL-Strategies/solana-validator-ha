@@ -111,7 +111,7 @@ func TestEnsureHAState_ReportsClusterRPCOutageWithoutActing(t *testing.T) {
 	t.Cleanup(server.Close)
 	cfg.Cluster.RPCURLs = []string{server.URL}
 	cfg.Cluster.RPCTimeoutDuration = time.Second
-	cfg.Cluster.RPCURLCooldownDuration = time.Minute
+	cfg.Cluster.RPCURLCooldownDuration = time.Nanosecond // This test checks recovery; cooldown enforcement is covered separately.
 	cfg.Validator.RPCURL = server.URL
 	manager := newTakeoverCandidate(t, cfg, selfIP)
 	manager.gossipState.SetRefreshNoOpForTest(false)

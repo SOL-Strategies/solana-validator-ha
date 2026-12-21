@@ -57,7 +57,7 @@ func TestEnsureHAState_PostDelayRefreshRPCFailureAndRecovery(t *testing.T) {
 	t.Cleanup(server.Close)
 	cfg.Cluster.RPCURLs = []string{server.URL}
 	cfg.Cluster.RPCTimeoutDuration = time.Second
-	cfg.Cluster.RPCURLCooldownDuration = time.Minute
+	cfg.Cluster.RPCURLCooldownDuration = time.Nanosecond // This test checks recovery; cooldown enforcement is covered separately.
 	cfg.Validator.RPCURL = server.URL
 	dir := enableRecording(cfg, t)
 	manager := newTakeoverCandidate(t, cfg, selfIP)

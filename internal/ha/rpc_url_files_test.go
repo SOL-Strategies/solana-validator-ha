@@ -54,4 +54,8 @@ func TestManager_FileRPCURL(t *testing.T) {
 	manager.gossipState.Refresh()
 	assert.Positive(t, requests.Load(), "resolved URL must reach the RPC transport")
 	assert.False(t, manager.gossipState.LastRefreshHadRPCError())
+	assert.Contains(t, logs.String(), "RPC endpoint selected")
+	assert.NotContains(t, logs.String(), endpoint)
+	assert.NotContains(t, logs.String(), "path-secret")
+	assert.NotContains(t, logs.String(), "query-secret")
 }
