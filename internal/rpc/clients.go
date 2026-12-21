@@ -41,6 +41,9 @@ type Client struct {
 	clients map[string]*rpc.Client
 	// lastSuccessfulURL tracks the last URL that succeeded to avoid it for throttling protection
 	lastSuccessfulURL string
+	// Success diagnostics are enabled only on the shared cluster client.
+	logEndpointSuccess bool
+	lastLoggedEndpoint string
 	// urlCooldowns tracks when rate-limited / access-forbidden / unreachable URLs may be retried again
 	urlCooldowns map[string]time.Time
 	timeout      time.Duration
@@ -71,6 +74,33 @@ func NewClient(logPrefix string, urls ...string) *Client {
 func (c *Client) WithURLLabels(labels map[string]string) *Client {
 	c.urlLabels = maps.Clone(labels)
 	return c
+}
+
+// WithEndpointLogging reports the first successful endpoint and provider changes.
+// Legacy URL arrays report only the first success because they rotate normally.
+func (c *Client) WithEndpointLogging() *Client {
+	c.logEndpointSuccess = true
+	return c
+}
+
+func (c *Client) logSuccessfulEndpoint(endpoint, method string) {
+	if !c.logEndpointSuccess || endpoint == c.lastLoggedEndpoint ||
+		(c.providers == nil && c.lastLoggedEndpoint != "") {
+		return
+	}
+	message := "RPC endpoint selected"
+	fields := []any{"method", method, "rpc_url", c.urlLabel(endpoint)}
+	if c.providers != nil {
+		message = "RPC provider selected"
+		fields = append(fields, "provider", endpoint)
+		if c.lastLoggedEndpoint != "" {
+			message = "RPC provider changed"
+			fields = append(fields, "previous_provider", c.lastLoggedEndpoint,
+				"previous_rpc_url", c.urlLabel(c.lastLoggedEndpoint))
+		}
+	}
+	c.logger.Info(message, fields...)
+	c.lastLoggedEndpoint = endpoint
 }
 
 func (c *Client) urlLabel(endpoint string) string {
@@ -280,6 +310,7 @@ func executeWithRetry[T any](c *Client, ctx context.Context, op rpcOperation[T])
 		}
 
 		// Success! Update the last successful URL
+		c.logSuccessfulEndpoint(url, op.name)
 		c.lastSuccessfulURL = url
 		return result, nil
 	}

@@ -251,6 +251,8 @@ func (m *Manager) initialize() error {
 			WithCooldown(m.cfg.Cluster.RPCURLCooldownDuration)
 	}
 
+	clusterRPC.WithEndpointLogging()
+
 	// create gossip state
 	m.logger.Debug("creating gossip state")
 	m.gossipState = gossip.NewState(gossip.Options{

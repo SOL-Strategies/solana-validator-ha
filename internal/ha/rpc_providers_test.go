@@ -99,6 +99,7 @@ func TestManagerFileRPCProvider(t *testing.T) {
 	require.False(t, manager.gossipState.LastRefreshHadRPCError())
 	require.Positive(t, requests.Load())
 	require.Contains(t, logs.String(), source)
+	require.Contains(t, logs.String(), "RPC provider selected")
 	for _, secret := range []string{endpoint, "path-secret", "query-secret"} {
 		require.NotContains(t, logs.String(), secret)
 	}

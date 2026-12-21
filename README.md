@@ -514,6 +514,15 @@ WARN [rpc_client]: RPC endpoint rate-limited or access forbidden, cooling down
 
 Eligible array URLs retain the existing rotation that tries the last successful URL after the other URLs. Cooling endpoints are never used as a last resort. Local-validator clients used for health and isolation checks retain their existing behavior.
 
+The cluster client logs its first successful endpoint at INFO. With `rpc_providers`, it then logs only changes to the successful provider, including fallback and recovery to a preferred provider:
+
+```log
+INFO RPC provider selected method=GetClusterNodes rpc_url=https://api.mainnet.solana.com provider=solana
+INFO RPC provider changed method=GetClusterNodes rpc_url=file:///run/secrets/triton-rpc-url provider=triton previous_provider=solana previous_rpc_url=https://api.mainnet.solana.com
+```
+
+Repeated successes and failed attempts do not produce selection messages. File-backed URLs use their safe source URI. Legacy `rpc_urls` logs its first success only, since healthy URLs rotate routinely. Local-validator clients do not emit these messages. The initial message appears on the first successful cluster RPC operation, without an extra startup probe; subsequent changes reflect successful operations across all RPC methods.
+
 #### Provider cooldown headers
 
 Use `cluster.rpc_providers` instead of `cluster.rpc_urls` to select endpoints by priority and read provider-specific cooldown headers. The two keys are mutually exclusive, including empty collections. Providers are tried in priority order on every operation; success does not rotate their order. Priorities must form the sequence `0` through `N-1`, and resolved URLs must be unique. File URIs must use an absolute local path, for example `file:///run/secrets/rpc-url`.
